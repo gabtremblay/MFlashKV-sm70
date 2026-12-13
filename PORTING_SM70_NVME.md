@@ -13,6 +13,7 @@ This branch (`port/sm70-regular-nvme`) extends MFlashKV's `cuda-local` and `targ
 2. **Regular & DRAM-less NVMe SSD Target (`target/mflashkv_target.c`)**
    - Added `allow_any_vendor=1` module parameter (still strictly authenticated by explicit `bdfs` + `serials` and `PCI_CLASS_STORAGE_EXPRESS`).
    - Added opt-in `enable_hmb=1` module parameter to allocate an NVMe Host Memory Buffer (up to 64 MiB, respecting `hmpre`/`hmmin`/`hmminds`) for DRAM-less consumer NVMe SSDs (e.g. MAXIO MAP1202).
+   - Added opt-in `shadow_db=1` host-DRAM shadow doorbell (`target/transport_local.h`, `src/cuda/local_host.cc`) with a per-claimed-queue adaptive kernel watcher thread so local mode works on Linux 6.12+/7.x kernels where NVIDIA's `os_lookup_user_io_memory()` stubs out `cudaHostRegisterIoMemory` (and across consumer root complexes without GPU→NVMe P2P MMIO routing).
    - Improved `-ENOSPC` diagnostic to report the controller's actual max SQ/CQ queue pairs when `queue_count` exceeds consumer controller limits.
    - Added Linux 6.19+/7.x compatibility for `dma_buf_attach_ops.invalidate_mappings` (renamed from `move_notify`).
 
@@ -28,8 +29,9 @@ make -j cuda-local CUDA=/usr/local/cuda-12.8 CXX=g++-14 ARCH=sm_70 DEPTH=256
 # 3. Unbind dedicated offline SSD from native nvme driver
 echo "$SSD_BDF" | sudo tee /sys/bus/pci/drivers/nvme/unbind
 
-# 4. Load target (DRAM staging hbm=0 is required on V100; enable_hmb=1 for DRAM-less SSDs)
+# 4. Load target (DRAM staging hbm=0 is required on V100; enable_hmb=1 for DRAM-less SSDs;
+#    shadow_db=1 for Linux 6.12+/7.x drivers where cudaHostRegisterIoMemory is unavailable)
 sudo insmod target/mflashkv_target.ko \
     bdfs="$SSD_BDF" serials="$SSD_SERIAL" \
-    allow_any_vendor=1 enable_hmb=1 queue_count=4 queue_depth=256
+    allow_any_vendor=1 enable_hmb=1 shadow_db=1 queue_count=8 queue_depth=256
 ```

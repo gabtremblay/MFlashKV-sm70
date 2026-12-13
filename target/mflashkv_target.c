@@ -30,6 +30,7 @@
 #include <rdma/ib_addr.h>
 #endif
 #ifdef MFLASHKV_TARGET_LOCAL
+#include <linux/kthread.h>
 #include "mflashkv/local_uapi.h"
 #endif
 #include "mflashkv/target_uapi.h"
@@ -49,6 +50,11 @@ static unsigned int vendor_ids[KT_MAX_VENDORS]={0x1e3b,0x144d,PCI_VENDOR_ID_HUAW
 static unsigned int nvendor_ids=3;
 static bool allow_any_vendor;
 static bool enable_hmb;
+#ifdef MFLASHKV_TARGET_LOCAL
+static bool shadow_db;
+module_param(shadow_db,bool,0400);
+MODULE_PARM_DESC(shadow_db,"Expose a host-DRAM shadow doorbell page with a kernel watcher for kernels/drivers without cudaHostRegisterIoMemory");
+#endif
 module_param_array(vendor_ids,uint,&nvendor_ids,0400);
 module_param(allow_any_vendor,bool,0400);
 module_param(enable_hmb,bool,0400);
@@ -185,6 +191,8 @@ struct kt_target {
 #endif
 #ifdef MFLASHKV_TARGET_LOCAL
     struct mflashkv_local_ipc ipc;
+    void *shadow_db_page;
+    struct task_struct *shadow_db_thread;
     bool has_ipc,local_claimed;
 #endif
     struct dma_buf *hbm_buffer;
@@ -608,6 +616,9 @@ static int target_stop(unsigned int index)
             free_dram(&t->ssd->dev,chunk_bytes(q,c),q->data[c],q->data_dma[c]);
         q->data_chunks=0;
         if(q->queues){free_dram(&t->ssd->dev,q->queue_bytes,q->queues,q->queues_dma);q->queues=NULL;}
+#ifdef MFLASHKV_TARGET_LOCAL
+        if(q->shadow_db_page){__free_page(virt_to_page(q->shadow_db_page));q->shadow_db_page=NULL;}
+#endif
     }
     for(i=0;i<t->hmb_descs;i++)
         if(t->hmb_chunks[i])
@@ -705,6 +716,14 @@ static int target_release(struct inode *inode,struct file *file)
     /* The file's last reference includes any surviving VMAs. */
     if(file->private_data) {
         struct kt_target *q=file->private_data;
+        if(q->shadow_db_thread) {
+            kthread_stop(q->shadow_db_thread);
+            q->shadow_db_thread=NULL;
+        }
+        if(q->shadow_db_page) {
+            __free_page(virt_to_page(q->shadow_db_page));
+            q->shadow_db_page=NULL;
+        }
         q->local_claimed=false;
         q->state=MFLASHKV_LOCAL_RETIRED;
     }
