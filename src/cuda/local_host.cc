@@ -84,8 +84,9 @@ static uint8_t* map_local(LinkResources& r, off_t offset, uint32_t bytes, unsign
     r.mappings.push_back({host, bytes, false});
     cudaError_t reg = cudaHostRegister(host, bytes, cudaHostRegisterMapped | flags);
     if (reg != cudaSuccess && (flags & cudaHostRegisterIoMemory)) {
-        // When the target exposes a host-DRAM shadow doorbell (shadow_db=1) for
-        // Linux 6.12+/7.x drivers lacking follow_pfn(), retry as regular mapped DRAM.
+        // Clear the stale CUDA last-error state before retrying as regular mapped DRAM
+        // for targets using a host-DRAM shadow doorbell (shadow_db=1).
+        (void)cudaGetLastError();
         reg = cudaHostRegister(host, bytes, cudaHostRegisterMapped);
     }
     checked(reg);
