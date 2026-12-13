@@ -129,7 +129,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         return rc;
     if (int rc = detail::cuda_error(cudaGetDeviceProperties(&gpu, o.gpu)))
         return rc;
-    if (gpu.major < 9)
+    if (gpu.major < 7)
         return -ENOTSUP;
     if (int rc = detail::cuda_error(detail::configure_finish_kernels()))
         return rc;

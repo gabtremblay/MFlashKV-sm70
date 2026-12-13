@@ -3,6 +3,7 @@
  * Device hot-unplug is not supported in this controlled experiment.
  */
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/pci.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
@@ -46,11 +47,18 @@ module_param_array(serials,charp,&nserials,0400);
 #define KT_MAX_VENDORS 16
 static unsigned int vendor_ids[KT_MAX_VENDORS]={0x1e3b,0x144d,PCI_VENDOR_ID_HUAWEI};
 static unsigned int nvendor_ids=3;
+static bool allow_any_vendor;
+static bool enable_hmb;
 module_param_array(vendor_ids,uint,&nvendor_ids,0400);
+module_param(allow_any_vendor,bool,0400);
+module_param(enable_hmb,bool,0400);
 MODULE_PARM_DESC(vendor_ids,"Accepted NVMe PCI vendor IDs (up to 16), replacing the default 0x1e3b,0x144d,0x19e5");
+MODULE_PARM_DESC(allow_any_vendor,"Allow any PCI_CLASS_STORAGE_EXPRESS NVMe vendor matching bdfs and serials");
+MODULE_PARM_DESC(enable_hmb,"Allocate NVMe Host Memory Buffer (up to 64 MiB) when supported by DRAM-less SSDs");
 static bool vendor_allowed(unsigned short vendor)
 {
     unsigned int i;
+    if(allow_any_vendor)return true;
     for(i=0;i<nvendor_ids;i++)if(vendor_ids[i]==vendor)return true;
     return false;
 }
@@ -140,6 +148,8 @@ struct kt_hbm_map {
     struct sg_table *sgt;
     bool pinned;
 };
+#define KT_HMB_MAX_DESCS 64
+#define KT_HMB_CHUNK_PAGES 256U /* 1 MiB per HMB descriptor chunk */
 struct kt_target {
     struct pci_dev *ssd;
     void __iomem *bar;
@@ -149,6 +159,13 @@ struct kt_target {
     void *data[KT_DATA_CHUNKS];
     dma_addr_t data_dma[KT_DATA_CHUNKS],data_nic[KT_DATA_CHUNKS];
     unsigned int data_chunks,data_nic_mapped;
+    /* Optional NVMe Host Memory Buffer for DRAM-less consumer NVMe SSDs. */
+    struct nvme_host_mem_buf_desc *hmb_desc_list;
+    dma_addr_t hmb_desc_dma;
+    void *hmb_chunks[KT_HMB_MAX_DESCS];
+    dma_addr_t hmb_chunk_dma[KT_HMB_MAX_DESCS];
+    size_t hmb_chunk_bytes[KT_HMB_MAX_DESCS];
+    unsigned int hmb_descs;
     u16 atail,ahead,acid;
     u8 aphase;
     bool admin_desynced; /* Shared admin queue: cleared by controller teardown. */
@@ -334,6 +351,54 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     ret=admin_submit(t,&cmd);if(ret)return ret;
     ctrl=t->admin+2*PAGE_SIZE;memcpy(serial,ctrl->sn,20);strim(serial);
     if(strcmp(serial,serials[index]))return -ENODEV;
+    if(enable_hmb) {
+        u32 hmpre=le32_to_cpu(ctrl->hmpre);
+        u32 hmmin=le32_to_cpu(ctrl->hmmin);
+        u32 hmminds=le32_to_cpu(ctrl->hmminds);
+        u32 target_pages=min_t(u32,hmpre,KT_HMB_MAX_DESCS*KT_HMB_CHUNK_PAGES);
+        u32 chunk_pages=max_t(u32,KT_HMB_CHUNK_PAGES,hmminds);
+        if(target_pages && target_pages>=hmmin && chunk_pages<=KT_HMB_MAX_DESCS*KT_HMB_CHUNK_PAGES) {
+            u32 remaining=target_pages,alloc_pages=0;
+            unsigned int n=0;
+            t->hmb_desc_list=dma_alloc_coherent(&t->ssd->dev,PAGE_SIZE,&t->hmb_desc_dma,GFP_KERNEL);
+            if(!t->hmb_desc_list)return -ENOMEM;
+            memset(t->hmb_desc_list,0,PAGE_SIZE);
+            while(remaining && n<KT_HMB_MAX_DESCS) {
+                u32 pages=min(remaining,chunk_pages);
+                size_t bytes=(size_t)pages*PAGE_SIZE;
+                t->hmb_chunks[n]=dma_alloc_coherent(&t->ssd->dev,bytes,&t->hmb_chunk_dma[n],GFP_KERNEL);
+                if(!t->hmb_chunks[n])break;
+                t->hmb_chunk_bytes[n]=bytes;
+                t->hmb_desc_list[n].addr=cpu_to_le64(t->hmb_chunk_dma[n]);
+                t->hmb_desc_list[n].size=cpu_to_le32(pages);
+                t->hmb_desc_list[n].rsvd=0;
+                alloc_pages+=pages;
+                remaining-=pages;
+                n++;
+            }
+            t->hmb_descs=n;
+            if(alloc_pages>=hmmin && n>0) {
+                memset(&cmd,0,sizeof(cmd));
+                cmd.features.opcode=nvme_admin_set_features;
+                cmd.features.fid=cpu_to_le32(NVME_FEAT_HOST_MEM_BUF);
+                cmd.features.dword11=cpu_to_le32(NVME_HOST_MEM_ENABLE);
+                cmd.features.dword12=cpu_to_le32(alloc_pages);
+                cmd.features.dword13=cpu_to_le32(lower_32_bits(t->hmb_desc_dma));
+                cmd.features.dword14=cpu_to_le32(upper_32_bits(t->hmb_desc_dma));
+                cmd.features.dword15=cpu_to_le32(n);
+                ret=admin_submit(t,&cmd);
+                if(ret) {
+                    pr_warn("mflashkv_target: %s HMB enable failed (%d); continuing without HMB\n",
+                            bdfs[index],ret);
+                } else {
+                    pr_info("mflashkv_target: %s enabled HMB (%u KiB across %u descriptors)\n",
+                            bdfs[index],alloc_pages*4U,n);
+                }
+            }
+        }
+    }
+    memset(&cmd,0,sizeof(cmd));
+    cmd.identify.opcode=nvme_admin_identify;cmd.identify.dptr.prp1=cpu_to_le64(t->admin_dma+2*PAGE_SIZE);
     memset(ctrl,0,PAGE_SIZE);cmd.identify.cns=NVME_ID_CNS_NS;cmd.identify.nsid=cpu_to_le32(1);
     ret=admin_submit(t,&cmd);if(ret)return ret;
     ns=(void*)ctrl;
@@ -362,7 +427,11 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     cmd.features.fid=cpu_to_le32(NVME_FEAT_NUM_QUEUES);
     cmd.features.dword11=cpu_to_le32((queue_count-1)|((queue_count-1)<<16));
     ret=admin_submit(t,&cmd);if(ret)return ret;
-    if((t->admin_result&65535)<queue_count-1 || (t->admin_result>>16)<queue_count-1)return -ENOSPC;
+    if((t->admin_result&65535)<queue_count-1 || (t->admin_result>>16)<queue_count-1) {
+        pr_err("mflashkv_target: %s supports at most %u SQ / %u CQ pairs, requested queue_count=%u\n",
+               bdfs[index],(t->admin_result&65535)+1U,(t->admin_result>>16)+1U,queue_count);
+        return -ENOSPC;
+    }
     for(j=0;j<queue_count;j++) {
         struct kt_target *q=&targets[index][j];
         q->ssd=t->ssd;q->bar=t->bar;
@@ -405,7 +474,12 @@ static void hbm_move_notify(struct dma_buf_attachment *attachment)
     WARN_ON_ONCE(map->sgt);
 }
 static const struct dma_buf_attach_ops hbm_attach_ops={
-    .allow_peer2peer=true,.move_notify=hbm_move_notify
+    .allow_peer2peer=true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+    .invalidate_mappings=hbm_move_notify
+#else
+    .move_notify=hbm_move_notify
+#endif
 };
 static int hbm_map(struct dma_buf *buffer,struct device *device,struct kt_hbm_map *map)
 {
@@ -535,6 +609,11 @@ static int target_stop(unsigned int index)
         q->data_chunks=0;
         if(q->queues){free_dram(&t->ssd->dev,q->queue_bytes,q->queues,q->queues_dma);q->queues=NULL;}
     }
+    for(i=0;i<t->hmb_descs;i++)
+        if(t->hmb_chunks[i])
+            dma_free_coherent(&t->ssd->dev,t->hmb_chunk_bytes[i],t->hmb_chunks[i],t->hmb_chunk_dma[i]);
+    if(t->hmb_desc_list)
+        dma_free_coherent(&t->ssd->dev,PAGE_SIZE,t->hmb_desc_list,t->hmb_desc_dma);
     if(t->admin)dma_free_coherent(&t->ssd->dev,3*PAGE_SIZE,t->admin,t->admin_dma);
     if(t->bar)pci_iounmap(t->ssd,t->bar);
     if(t->claimed)pci_release_region(t->ssd,0);

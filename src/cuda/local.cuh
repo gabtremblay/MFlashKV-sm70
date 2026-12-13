@@ -51,8 +51,10 @@ inline constexpr unsigned kLocalReadWarps = 16;
 inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
 
 struct LocalReadScratch {
+#ifndef MFLASHKV_NO_TMA
     alignas(128) uint8_t pages[kLocalReadWarps][kBlockBytes];
     uint64_t barriers[kLocalReadWarps];
+#endif
     uint32_t slots[32], count, completed;
     const IoRequest* requests;
 };
@@ -63,11 +65,15 @@ __device__ inline LocalReadScratch& local_read_scratch() {
 }
 
 __device__ inline void init_read_barriers(LocalReadScratch& scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(MFLASHKV_NO_TMA)
     if (threadIdx.x < kLocalReadWarps) {
         const uint32_t barrier = __cvta_generic_to_shared(&scratch.barriers[threadIdx.x]);
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n\tfence.proxy.async.shared::cta;"
                      :: "r"(barrier) : "memory");
     }
+#else
+    (void)scratch;
+#endif
     __syncthreads();
 }
 
@@ -80,13 +86,16 @@ template <bool Pipelined>
 __device__ inline void copy_slots(DeviceLink* q, const Lanes& lanes, LocalReadScratch& scratch,
                                   const uint32_t* seen) {
     const unsigned warp = threadIdx.x / 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(MFLASHKV_NO_TMA)
     const uint32_t page = __cvta_generic_to_shared(scratch.pages[warp]);
     const uint32_t barrier = __cvta_generic_to_shared(&scratch.barriers[warp]);
+#endif
     const bool skip_completed = !Pipelined && scratch.completed != 0;
     for (unsigned i = warp; i < scratch.count; i += kLocalReadWarps) {
         if (skip_completed && (seen[i / 32] & (1u << (i % 32))))
             continue;
         const uint32_t slot = Pipelined ? scratch.slots[i] : i;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(MFLASHKV_NO_TMA)
         if (!lanes.rank) {
             uint64_t token;
             asm volatile("fence.proxy.async;\n\t"
@@ -105,6 +114,13 @@ __device__ inline void copy_slots(DeviceLink* q, const Lanes& lanes, LocalReadSc
         sync(lanes);
         copy_page(lanes, scratch.requests[slot].address, scratch.pages[warp]);
         sync(lanes);
+#else
+        // SM70 (Volta) through SM89 (Ada) fallback: direct warp-coalesced 128-bit copy
+        // from PCIe-mapped host DRAM staging slot into target VRAM page.
+        // Ordering against SSD DMA writes is guaranteed by ld.acquire.sys on the CQE.
+        copy_page(lanes, scratch.requests[slot].address, slot_address(q, slot));
+        sync(lanes);
+#endif
     }
 }
 

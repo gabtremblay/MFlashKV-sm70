@@ -2,6 +2,10 @@ ROOT := ../..
 CUDA ?= /usr/local/cuda
 DOCA ?= /opt/mellanox/doca
 ARCH ?= sm_90
+# Automatically disable Hopper TMA scratch buffer when building without sm_90+ targets.
+ifeq ($(filter sm_90 sm_90a sm_100 sm_100a sm_120,$(ARCH)),)
+override CPPFLAGS += -DMFLASHKV_NO_TMA
+endif
 # Largest queue depth a link may use (storage sizing); each link runs at the
 # depth its endpoint reports (256, 512, 1024 or 2048, at most DEPTH).
 DEPTH ?= 2048
