@@ -193,6 +193,7 @@ struct kt_target {
     struct mflashkv_local_ipc ipc;
     void *shadow_db_page;
     struct task_struct *shadow_db_thread;
+    unsigned int target_index;
     bool has_ipc,local_claimed;
 #endif
     struct dma_buf *hbm_buffer;
@@ -295,6 +296,27 @@ static int create_io_queues(struct kt_target *controller,struct kt_target *q)
     /* On failure the controller may still own the CQ: STOP must precede unmap. */
     return admin_submit(controller,&cmd);
 }
+#ifdef MFLASHKV_TARGET_LOCAL
+static int reset_io_queues(struct kt_target *controller,struct kt_target *q)
+{
+    struct nvme_command cmd={};
+    int ret;
+    if(!controller->running || controller->admin_desynced || !q->queues)
+        return -EIO;
+    cmd.delete_queue.opcode=nvme_admin_delete_sq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    ret=admin_submit(controller,&cmd);
+    if(ret)return ret;
+    memset(&cmd,0,sizeof(cmd));
+    cmd.delete_queue.opcode=nvme_admin_delete_cq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    ret=admin_submit(controller,&cmd);
+    if(ret)return ret;
+    memset(q->queues,0,q->queue_bytes);
+    dma_wmb();
+    return create_io_queues(controller,q);
+}
+#endif
 static int nvme_start(struct kt_target *t,unsigned int index)
 {
     struct pci_dev *pdev=NULL;
@@ -443,6 +465,9 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     for(j=0;j<queue_count;j++) {
         struct kt_target *q=&targets[index][j];
         q->ssd=t->ssd;q->bar=t->bar;
+#ifdef MFLASHKV_TARGET_LOCAL
+        q->target_index=index;
+#endif
         q->ep.abi=MFLASHKV_ABI;q->ep.qid=j+1;
         q->ep.depth=qid_depth(j);
         q->ep.buffer_slots=q->ep.depth;q->ep.nsid=1;
@@ -725,7 +750,10 @@ static int target_release(struct inode *inode,struct file *file)
             q->shadow_db_page=NULL;
         }
         q->local_claimed=false;
-        q->state=MFLASHKV_LOCAL_RETIRED;
+        if(!hbm && q->queues && reset_io_queues(&targets[q->target_index][0],q)==0)
+            q->state=MFLASHKV_NVME_READY;
+        else
+            q->state=MFLASHKV_LOCAL_RETIRED;
     }
 #endif
     for(i=0;i<nbdfs;i++)for(j=0;j<queue_count;j++)

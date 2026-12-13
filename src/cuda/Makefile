@@ -43,7 +43,7 @@ HOST_LIBS += $(DOCA_LDFLAGS) -ldoca_verbs -ldoca_common -libverbs -lmlx5
 OBJECTS += $(BUILD)/host.o
 endif
 
-EXAMPLES := $(addprefix $(BUILD)/,read write)
+EXAMPLES := $(addprefix $(BUILD)/,read write bench_local)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_cuda.a $(EXAMPLES)
