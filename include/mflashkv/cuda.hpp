@@ -81,5 +81,10 @@ inline constexpr int kProcessExitRequired = -EOWNERDEAD;
                                  Operation op);
 [[nodiscard]] int finish_batches(const IoBatch* d_batches, uint32_t num_batches, cudaStream_t stream,
                                  ReadPolicy policy = ReadPolicy::Fused);
+
+// Sliding-window multi-page PRP-list local NVMe slab streaming (one CTA per link).
+// Reuses existing link staging slots for both data and PRP lists (no kernel ABI changes).
+[[nodiscard]] int run_slab_batches(const SlabBatch* d_batches, uint32_t num_batches, cudaStream_t stream,
+                                   Operation op, bool fua = false);
 } // namespace mflashkv::cuda
 

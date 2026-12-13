@@ -42,6 +42,23 @@ static_assert(sizeof(IoRequest) == 24);
 static_assert(sizeof(IoStatus) == 64 && alignof(IoStatus) == 64);
 static_assert(std::is_trivially_copyable_v<IoBatch>);
 
+// Contiguous multi-block extent descriptor for high-throughput MoE weight / tensor streaming.
+struct SlabRequest {
+    uint64_t first_block = 0;               // relative 4 KiB block within this link's range
+    uint32_t block_count = 0;               // number of contiguous 4 KiB blocks
+    uint32_t reserved = 0;
+    MFLASHKV_GM uint8_t* address = nullptr; // absolute local device address (16-byte aligned preferred)
+};
+struct SlabBatch {
+    MFLASHKV_GM IoLinkDevice* link = nullptr;
+    MFLASHKV_GM const SlabRequest* items = nullptr;
+    uint32_t count = 0;        // number of SlabRequest entries in items
+    uint32_t chunk_blocks = 0; // 4 KiB blocks per NVMe command (0 = auto 16 = 64 KiB, max 128 = 512 KiB)
+    MFLASHKV_GM IoStatus* result = nullptr;
+};
+static_assert(sizeof(SlabRequest) == 24);
+static_assert(std::is_trivially_copyable_v<SlabBatch>);
+
 } // namespace mflashkv
 
 #undef MFLASHKV_GM

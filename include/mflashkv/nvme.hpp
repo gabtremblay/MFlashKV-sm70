@@ -79,6 +79,29 @@ MFLASH_NVME_FN inline void fill_rw(
     cmd.nlb = uint16_t(lbas - 1);
     cmd.control = opcode == kWrite ? kForceUnitAccess : 0;
 }
+MFLASH_NVME_FN inline void fill_rw_slab(
+#if defined(__CCE_AICORE__)
+    __gm__
+#endif
+    Command& cmd, uint8_t opcode, uint16_t cid, uint32_t nsid, uint64_t prp1, uint64_t prp2,
+    uint64_t first_block, uint32_t block_count, uint32_t lbas_per_block, bool fua = false)
+{
+    cmd.opcode = opcode;
+    cmd.flags = 0;
+    cmd.cid = cid;
+    cmd.nsid = nsid;
+    cmd.reserved = 0;
+    cmd.metadata = 0;
+    cmd.prp1 = prp1;
+    cmd.prp2 = prp2;
+    cmd.slba = first_block * lbas_per_block;
+    cmd.nlb = uint16_t(block_count * lbas_per_block - 1);
+    cmd.control = (opcode == kWrite && fua) ? kForceUnitAccess : 0;
+    cmd.dsmgmt = 0;
+    cmd.reftag = 0;
+    cmd.apptag = 0;
+    cmd.appmask = 0;
+}
 #undef MFLASH_NVME_FN
 static_assert(sizeof(Command) == 64 && sizeof(Completion) == 16);
 static_assert(offsetof(Command, prp1) == 24 && offsetof(Command, slba) == 40);

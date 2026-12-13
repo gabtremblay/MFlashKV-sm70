@@ -168,6 +168,116 @@ int main(int argc, char** argv) {
     std::printf("Random 4KiB x %u (%dQ, Pipelined): %.2f ms  (%.2f GB/s, %.0f kIOPS)\n", exp_blocks, max_q,
                 trnd * 1e3, (exp_bytes / 1e9) / trnd, (exp_blocks / trnd) / 1e3);
 
+    // --- Sliding-Window Multi-Page PRP-List Slab Streaming Benchmark ---
+    std::printf("\n=== Sliding-Window PRP-List Slab Streaming (no 4 KiB IOPS bottleneck) ===\n");
+    SlabRequest* d_slab_reqs = nullptr;
+    SlabBatch* d_slab_batches = nullptr;
+    IoStatus* d_slab_res = nullptr;
+    ck(cudaMalloc(&d_slab_reqs, max_q * sizeof(SlabRequest)), "cudaMalloc slab_reqs");
+    ck(cudaMalloc(&d_slab_batches, max_q * sizeof(SlabBatch)), "cudaMalloc slab_batches");
+    ck(cudaMalloc(&d_slab_res, max_q * sizeof(IoStatus)), "cudaMalloc slab_res");
+
+    auto run_slab_op = [&](int nq, uint32_t nblocks, uint32_t chunk_blocks, uint8_t* gpu_buf, Operation op,
+                           bool fua) -> double {
+        std::vector<SlabRequest> h_sreqs(nq);
+        std::vector<SlabBatch> h_sbatches(nq);
+        const uint32_t per_q = nblocks / static_cast<uint32_t>(nq);
+        uint32_t off = 0;
+        for (int q = 0; q < nq; ++q) {
+            const uint32_t c = (q == nq - 1) ? (nblocks - off) : per_q;
+            h_sreqs[q] = {off, c, 0, gpu_buf + static_cast<uint64_t>(off) * kBlockBytes};
+            h_sbatches[q] = {links[q].device, d_slab_reqs + q, 1u, chunk_blocks, d_slab_res + q};
+            off += c;
+        }
+        ck(cudaMemcpyAsync(d_slab_reqs, h_sreqs.data(), nq * sizeof(SlabRequest), cudaMemcpyHostToDevice,
+                           stream),
+           "H2D slab_reqs");
+        ck(cudaMemcpyAsync(d_slab_batches, h_sbatches.data(), nq * sizeof(SlabBatch), cudaMemcpyHostToDevice,
+                           stream),
+           "H2D slab_batches");
+        ck(cudaStreamSynchronize(stream), "sync slab prep");
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ckrc(run_slab_batches(d_slab_batches, static_cast<uint32_t>(nq), stream, op, fua), "run_slab_batches");
+        ck(cudaStreamSynchronize(stream), "sync slab io");
+        const auto t1 = std::chrono::steady_clock::now();
+
+        std::vector<IoStatus> h_sres(nq);
+        ck(cudaMemcpy(h_sres.data(), d_slab_res, nq * sizeof(IoStatus), cudaMemcpyDeviceToHost),
+           "D2H slab res");
+        for (int q = 0; q < nq; ++q) {
+            if (h_sres[q].code != IoCode::Success) {
+                std::fprintf(stderr, "Slab I/O error on q=%d: code=%u sct=%u sc=%u\n", q,
+                             static_cast<unsigned>(h_sres[q].code), h_sres[q].nvme_sct, h_sres[q].nvme_sc);
+                std::exit(1);
+            }
+        }
+        return std::chrono::duration<double>(t1 - t0).count();
+    };
+
+    // 1. Write 64 MiB with 128 KiB PRP-list slab commands (no FUA), then read back and verify bit-for-bit!
+    for (size_t i = 0; i < h_src.size(); ++i)
+        h_src[i] = static_cast<uint32_t>(i * 1140071481u ^ 0x5A5AA5A5u);
+    ck(cudaMemcpy(d_src, h_src.data(), total_bytes, cudaMemcpyHostToDevice), "H2D slab src");
+    ck(cudaMemset(d_dst, 0, total_bytes), "memset slab dst");
+
+    const double tsw = run_slab_op(1, total_blocks, 32, d_src, Operation::Write, false);
+    std::printf("Slab Write %zu MiB (1Q, 128KiB chunks, no-FUA): %.2f ms  (%.2f GB/s)\n", total_mb, tsw * 1e3,
+                (total_bytes / 1e9) / tsw);
+
+    const double tsrv = run_slab_op(1, total_blocks, 32, d_dst, Operation::Read, false);
+    ck(cudaMemcpy(h_dst.data(), d_dst, total_bytes, cudaMemcpyDeviceToHost), "D2H slab verify");
+    size_t slab_mismatches = 0;
+    for (size_t i = 0; i < h_src.size(); ++i)
+        if (h_src[i] != h_dst[i])
+            ++slab_mismatches;
+    std::printf("Slab Read  %zu MiB (1Q, 128KiB chunks, verified): %.2f ms  (%.2f GB/s)  mismatches=%zu\n",
+                total_mb, tsrv * 1e3, (total_bytes / 1e9) / tsrv, slab_mismatches);
+    if (slab_mismatches) {
+        std::fprintf(stderr, "SLAB DATA MISMATCH (%zu words)!\n", slab_mismatches);
+        return 1;
+    }
+
+    // 2. Sweep chunk sizes (32 KiB, 64 KiB, 128 KiB) and queue counts (1, 2, 4)
+    for (uint32_t chunk : {8u, 16u, 32u}) {
+        for (int nq = 1; nq <= std::min(max_q, 4); nq *= 2) {
+            double best = 1e9, sum = 0.0;
+            constexpr int kIters = 5;
+            for (int it = 0; it < kIters; ++it) {
+                const double t = run_slab_op(nq, total_blocks, chunk, d_dst, Operation::Read, false);
+                if (t < best)
+                    best = t;
+                sum += t;
+            }
+            const double avg = sum / kIters;
+            std::printf("Slab Read  %zu MiB (%dQ, %3u KiB): avg=%.2f ms (%.2f GB/s)  best=%.2f ms (%.2f GB/s)\n",
+                        total_mb, nq, chunk * 4u, avg * 1e3, (total_bytes / 1e9) / avg, best * 1e3,
+                        (total_bytes / 1e9) / best);
+        }
+    }
+
+    // 3. Single 16 MiB MoE Expert latency via Slab Read (1Q & 2Q, 64 KiB & 128 KiB)
+    for (uint32_t chunk : {16u, 32u}) {
+        for (int nq : {1, std::min(max_q, 2)}) {
+            double sum = 0.0, best = 1e9;
+            constexpr int kIters = 10;
+            for (int it = 0; it < kIters; ++it) {
+                const double t = run_slab_op(nq, exp_blocks, chunk, d_dst, Operation::Read, false);
+                if (t < best)
+                    best = t;
+                sum += t;
+            }
+            const double avg = sum / kIters;
+            std::printf("Slab Expert %.0f MiB (%dQ, %3u KiB): avg=%.2f ms (%.2f GB/s)  best=%.2f ms (%.2f GB/s)\n",
+                        exp_bytes / (1024.0 * 1024.0), nq, chunk * 4u, avg * 1e3, (exp_bytes / 1e9) / avg,
+                        best * 1e3, (exp_bytes / 1e9) / best);
+        }
+    }
+
+    cudaFree(d_slab_res);
+    cudaFree(d_slab_batches);
+    cudaFree(d_slab_reqs);
+
     cudaStreamDestroy(stream);
     cudaFree(d_batches);
     cudaFree(d_counts);

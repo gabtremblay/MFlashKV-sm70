@@ -111,6 +111,11 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
     detail::read_barrier<1>();
 }
 
+__global__ void __launch_bounds__(detail::kFinishThreads)
+run_slab(const SlabBatch* batches, Operation op, bool fua) {
+    detail::run_local_slab(batches[blockIdx.x], op, fua);
+}
+
 int launch_status(cudaError_t e) {
     if (e == cudaSuccess)
         return 0;
@@ -154,6 +159,15 @@ int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Read
     default:
         return -EINVAL;
     }
+    return launch_status(cudaGetLastError());
+}
+
+int run_slab_batches(const SlabBatch* batches, uint32_t n, cudaStream_t stream, Operation op, bool fua) {
+    if (!n)
+        return 0;
+    if (!batches || (op != Operation::Read && op != Operation::Write))
+        return -EINVAL;
+    run_slab<<<n, detail::kFinishThreads, 0, stream>>>(batches, op, fua);
     return launch_status(cudaGetLastError());
 }
 } // namespace mflashkv::cuda

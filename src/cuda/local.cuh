@@ -206,4 +206,310 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
     sync(lanes);
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
+
+inline constexpr unsigned kMaxSlabWindow = 256;
+
+struct SlabSlotMeta {
+    uint8_t* gpu_addr;
+    uint64_t first_block;
+    uint32_t num_blocks;
+    uint16_t cid;
+    uint8_t in_flight;
+    uint8_t pad;
+};
+
+__device__ inline void copy_slab_chunk(uint8_t* dst, const uint8_t* src, size_t bytes, bool from_staging) {
+    if (((uintptr_t(dst) | uintptr_t(src) | bytes) & (alignof(uint4) - 1)) == 0) {
+        const size_t nvec = bytes / sizeof(uint4);
+        auto* d4 = reinterpret_cast<uint4*>(dst);
+        const auto* s4 = reinterpret_cast<const uint4*>(src);
+        if (from_staging) {
+            for (size_t i = threadIdx.x; i < nvec; i += blockDim.x) {
+                uint4 v;
+                asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                             : "l"(s4 + i));
+                d4[i] = v;
+            }
+        } else {
+            for (size_t i = threadIdx.x; i < nvec; i += blockDim.x)
+                d4[i] = s4[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < bytes; i += blockDim.x)
+            dst[i] = src[i];
+    }
+}
+
+__device__ inline void run_local_slab(const SlabBatch& b, Operation op, bool fua) {
+    __shared__ SlabSlotMeta slots[kMaxSlabWindow];
+    __shared__ uint16_t active_list[kMaxSlabWindow];
+    __shared__ uint32_t s_chunk_blocks, s_window, s_list_cnt, s_in_flight, s_abort;
+    __shared__ IoStatus s_status;
+
+    auto* q = static_cast<DeviceLink*>(b.link);
+    const auto& nv = q->remote.nvme;
+    const bool is_write = (op == Operation::Write);
+    const uint32_t lbas_per_block = kBlockBytes / nv.lba_bytes;
+
+    if (!threadIdx.x) {
+        s_abort = 0;
+        s_in_flight = 0;
+        s_list_cnt = 0;
+        s_status = {IoCode::Success, 0, 0, 0};
+
+        if (q->transport != LinkTransport::Local || q->state.fault || !nv.depth || !nv.lba_bytes) {
+            s_abort = 1;
+            s_status = {IoCode::TransportError, 0, 0, 0};
+        } else {
+            // Default 16 blocks = 64 KiB per NVMe command; cap at 128 blocks (512 KiB, MDTS=7).
+            uint32_t k = b.chunk_blocks ? b.chunk_blocks : 16u;
+            if (k > 128u)
+                k = 128u;
+            if (k > nv.depth / 2u)
+                k = nv.depth / 2u;
+            if (!k)
+                k = 1u;
+            uint32_t w = (k >= 3u) ? (nv.depth / (k + 1u)) : (nv.depth / k);
+            if (w >= nv.depth)
+                w = nv.depth - 1u;
+            if (w > kMaxSlabWindow)
+                w = kMaxSlabWindow;
+            if (!w) {
+                k = 1u;
+                w = min(nv.depth - 1u, kMaxSlabWindow);
+            }
+            s_chunk_blocks = k;
+            s_window = w;
+            for (uint32_t i = 0; i < w; ++i)
+                slots[i].in_flight = 0;
+            // Validate all slab requests upfront.
+            for (uint32_t r = 0; r < b.count; ++r) {
+                const auto& req = b.items[r];
+                if (req.first_block > nv.block_count ||
+                    req.block_count > nv.block_count - req.first_block) {
+                    s_abort = 1;
+                    s_status = {IoCode::NotCompleted, 0, 0, 0};
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_abort) {
+        if (!threadIdx.x && b.result)
+            *b.result = s_status;
+        return;
+    }
+
+    const uint32_t K = s_chunk_blocks;
+    const uint32_t W = s_window;
+
+    // Populate per-window-slot PRP list pages in the tail of the staging pool (slots W*K .. W*K + W - 1).
+    if (K >= 3u) {
+        const uint32_t prp_entries = K - 1u;
+        const uint32_t total_entries = W * prp_entries;
+        for (uint32_t idx = threadIdx.x; idx < total_entries; idx += blockDim.x) {
+            const uint32_t w = idx / prp_entries;
+            const uint32_t p = idx % prp_entries;
+            auto* prp_list = reinterpret_cast<uint64_t*>(slot_address(q, W * K + w));
+            prp_list[p] = q->remote.memory.data_dma[w * K + 1u + p];
+        }
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    auto* sq = reinterpret_cast<nvme::Command*>(q->remote.memory.sq.addr);
+    const auto* cq = reinterpret_cast<const nvme::Completion*>(q->remote.memory.cq.addr);
+
+    // Cursor state owned exclusively by thread 0.
+    uint32_t req_idx = 0;
+    uint32_t req_blk_off = 0;
+    uint64_t deadline_ns = 0;
+
+    auto next_chunk = [&](uint32_t w) -> bool {
+        while (req_idx < b.count && req_blk_off >= b.items[req_idx].block_count) {
+            ++req_idx;
+            req_blk_off = 0;
+        }
+        if (req_idx >= b.count)
+            return false;
+        const auto& req = b.items[req_idx];
+        const uint32_t rem = req.block_count - req_blk_off;
+        const uint32_t take = rem < K ? rem : K;
+        slots[w].gpu_addr = req.address + static_cast<uint64_t>(req_blk_off) * kBlockBytes;
+        slots[w].first_block = nv.first_block + req.first_block + req_blk_off;
+        slots[w].num_blocks = take;
+        slots[w].in_flight = 1;
+        req_blk_off += take;
+        return true;
+    };
+
+    auto submit_list = [&](uint32_t cnt) {
+        auto& st = q->state.nvme;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t w = active_list[i];
+            const uint32_t nblk = slots[w].num_blocks;
+            const uint64_t prp1 = q->remote.memory.data_dma[w * K];
+            const uint64_t prp2 =
+                (nblk == 1u) ? 0ULL
+                             : (nblk == 2u ? q->remote.memory.data_dma[w * K + 1u]
+                                           : q->remote.memory.data_dma[W * K + w]);
+            const uint16_t cid = st.next_cid;
+            st.next_cid = nvme::advance_cid(cid, 1u);
+            slots[w].cid = cid;
+            nvme::Command cmd{};
+            nvme::fill_rw_slab(cmd, is_write ? nvme::kWrite : nvme::kRead, cid, nv.nsid, prp1, prp2,
+                               slots[w].first_block, nblk, lbas_per_block, fua);
+            sq[st.sq_tail] = cmd;
+            st.sq_tail = nvme::ring_advance(st.sq_tail, 1u, nv.depth);
+            ++s_in_flight;
+        }
+        q->statistics.nvme_submitted += cnt;
+        ++q->statistics.sq_doorbells;
+        ++q->statistics.batches;
+        deadline_ns = now_ns() + q->timeout_ns;
+        nvme_doorbell(q->remote.memory.sqdb.addr, st.sq_tail);
+    };
+
+    // Initial window fill.
+    if (!threadIdx.x) {
+        uint32_t cnt = 0;
+        for (uint32_t w = 0; w < W; ++w) {
+            if (!next_chunk(w))
+                break;
+            active_list[cnt++] = static_cast<uint16_t>(w);
+        }
+        s_list_cnt = cnt;
+    }
+    __syncthreads();
+
+    if (s_list_cnt > 0) {
+        if (is_write) {
+            for (uint32_t i = 0; i < s_list_cnt; ++i) {
+                const uint32_t w = active_list[i];
+                copy_slab_chunk(slot_address(q, w * K), slots[w].gpu_addr,
+                                static_cast<size_t>(slots[w].num_blocks) * kBlockBytes, false);
+            }
+            __threadfence_system();
+            __syncthreads();
+        }
+        if (!threadIdx.x)
+            submit_list(s_list_cnt);
+        __syncthreads();
+    }
+
+    // Sliding-window completion & refill loop: SSD stays continuously fed until every slab finishes.
+    while (s_in_flight > 0 && !s_abort) {
+        if (!threadIdx.x) {
+            auto& st = q->state.nvme;
+            uint32_t ready_cnt = 0;
+            while (ready_cnt == 0) {
+                if (now_ns() > deadline_ns) {
+                    q->state.fault = 1;
+                    ++q->statistics.failures;
+                    s_abort = 1;
+                    s_status = {IoCode::TransportError, 0, 0, 0};
+                    break;
+                }
+                ++q->statistics.cq_reads;
+                while (ready_cnt < s_in_flight) {
+                    const auto* cqe = cq + st.cq_head;
+                    uint64_t entry;
+                    asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                                 : "=l"(entry)
+                                 : "l"(reinterpret_cast<const uint64_t*>(cqe) + 1)
+                                 : "memory");
+                    const uint32_t status = static_cast<uint32_t>(entry >> 48);
+                    if ((status & 1u) != st.cq_phase)
+                        break;
+                    const uint16_t sq_id = static_cast<uint16_t>(entry >> 16);
+                    const uint16_t cid = static_cast<uint16_t>(entry >> 32);
+                    st.cq_head = nvme::ring_advance(st.cq_head, 1u, nv.depth);
+                    if (st.cq_head == 0)
+                        st.cq_phase ^= 1u;
+
+                    uint32_t found = W;
+                    for (uint32_t w = 0; w < W; ++w) {
+                        if (slots[w].in_flight && slots[w].cid == cid) {
+                            found = w;
+                            break;
+                        }
+                    }
+                    if (sq_id != nv.qid || found >= W) {
+                        q->state.fault = 1;
+                        ++q->statistics.failures;
+                        s_abort = 1;
+                        s_status = {IoCode::TransportError, 0, 0, 0};
+                        break;
+                    }
+                    slots[found].in_flight = 0;
+                    if (status >> 1) {
+                        if (s_status.code == IoCode::Success)
+                            s_status = {IoCode::NvmeError, static_cast<uint8_t>((status >> 9) & 7u),
+                                        static_cast<uint8_t>(status >> 1), 0};
+                    }
+                    active_list[ready_cnt++] = static_cast<uint16_t>(found);
+                }
+            }
+            if (ready_cnt > 0) {
+                s_in_flight -= ready_cnt;
+                ++q->statistics.cq_doorbells;
+                nvme_doorbell(q->remote.memory.cqdb.addr, st.cq_head);
+                deadline_ns = now_ns() + q->timeout_ns;
+            }
+            s_list_cnt = ready_cnt;
+        }
+        __syncthreads();
+
+        if (s_abort)
+            break;
+
+        const uint32_t completed_cnt = s_list_cnt;
+        if (!is_write && completed_cnt > 0) {
+            for (uint32_t i = 0; i < completed_cnt; ++i) {
+                const uint32_t w = active_list[i];
+                copy_slab_chunk(slots[w].gpu_addr, slot_address(q, w * K),
+                                static_cast<size_t>(slots[w].num_blocks) * kBlockBytes, true);
+            }
+            if (!threadIdx.x)
+                q->statistics.data_reads += completed_cnt;
+            __syncthreads();
+        }
+
+        // Refill the exact freed slots with the next chunks.
+        if (!threadIdx.x) {
+            uint32_t refill_cnt = 0;
+            if (s_status.code == IoCode::Success) {
+                for (uint32_t i = 0; i < completed_cnt; ++i) {
+                    const uint32_t w = active_list[i];
+                    if (!next_chunk(w))
+                        break;
+                    active_list[refill_cnt++] = static_cast<uint16_t>(w);
+                }
+            }
+            s_list_cnt = refill_cnt;
+        }
+        __syncthreads();
+
+        if (s_list_cnt > 0) {
+            if (is_write) {
+                for (uint32_t i = 0; i < s_list_cnt; ++i) {
+                    const uint32_t w = active_list[i];
+                    copy_slab_chunk(slot_address(q, w * K), slots[w].gpu_addr,
+                                    static_cast<size_t>(slots[w].num_blocks) * kBlockBytes, false);
+                }
+                __threadfence_system();
+                __syncthreads();
+            }
+            if (!threadIdx.x)
+                submit_list(s_list_cnt);
+            __syncthreads();
+        }
+    }
+
+    if (!threadIdx.x && b.result)
+        *b.result = s_status;
+}
 } // namespace mflashkv::cuda::detail
