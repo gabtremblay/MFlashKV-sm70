@@ -1,52 +1,217 @@
-# MFlashKV
+# MFlashKV-sm70
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-007EC6.svg)](LICENSE)
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-B45309.svg)](docs/MFlashKV-MiniMax.pdf)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus&logoColor=white)](Makefile)
-[![CUDA: SM90+](https://img.shields.io/badge/CUDA-SM90%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#build)
+[![CUDA: SM70+](https://img.shields.io/badge/CUDA-SM70%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#quick-user-guide-normal-nvme-hardware)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
-[![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
+[![NVMe: 4 KiB + Multi-Page Slabs](https://img.shields.io/badge/NVMe-4_KiB_%2B_Slabs-6F42C1.svg)](API_IOLINK.md)
 
-[Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
+[Read the upstream paper (PDF)](docs/MFlashKV-MiniMax.pdf) · [SM70 & regular NVMe porting notes](PORTING_SM70_NVME.md) · [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
-MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target owns the controller and exports its queues, data slots and doorbells.
+**MFlashKV-sm70** is a fork of [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) that brings GPU-driven raw NVMe block I/O to **pre-Hopper NVIDIA GPUs (Volta SM70 through Ada SM89, as well as SM90+)**, **standard consumer/enterprise and DRAM-less NVMe SSDs**, and **modern Linux 6.12+/7.x kernels**—without requiring Hopper TMA, enterprise-only SSD whitelists, DOCA, or RDMA/RoCE hardware for local SSD access.
+
+MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork, contiguous multi-page slabs) directly on an NVMe SSD. Each `IoLink` owns one NVMe I/O queue pair, driven directly from a CUDA stream or CUDA Graph, while the `mflashkv_target.ko` Linux kernel module owns the controller and exports its queues, staging slots, and doorbells via `/dev/mflashkv_target`.
+
+---
+
+## What's Different in This Fork
+
+| Area | Upstream `MiniMax-AI/MFlashKV` | This Fork (`MFlashKV-sm70`) |
+|---|---|---|
+| **CUDA GPU architectures (local)** | Hopper (`sm_90+`) only; relies on Hopper TMA (`cp.async.bulk`) and ~65 KiB dynamic shared memory | **SM70+ (`sm_70` Volta through `sm_89` Ada, plus `sm_90+`)**. Adds a warp-coalesced 128-bit (`uint4`) copy path ordered by `ld.acquire.sys.global.u64` (<256 B shared memory), auto-enabling `-DMFLASHKV_NO_TMA` when `ARCH` has no `sm_90+` targets |
+| **NVMe SSD compatibility** | Restricted to 3 default PCI vendor IDs (`0x1e3b`, `0x144d`, `0x19e5`) and enterprise drives with onboard DRAM | Adds **`allow_any_vendor=1`** (still strictly gated by explicit `bdfs` + `serials` and NVMe PCI class) and **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), plus clearer `-ENOSPC` controller queue-limit diagnostics |
+| **Doorbell & Linux 6.12+/7.x support** | Requires direct GPU MMIO BAR mapping (`cudaHostRegisterIoMemory`) and pre-6.19 `dma_buf` ops | Adds opt-in **`shadow_db=1`** host-DRAM shadow doorbell with an adaptive per-queue kernel watcher thread (works on Linux 6.12+/7.x NVIDIA drivers where `cudaHostRegisterIoMemory` is unavailable and on PCIe root complexes without GPU→NVMe MMIO P2P), plus Linux 6.19+/7.x `dma_buf_attach_ops.invalidate_mappings` compatibility |
+| **Multi-page streaming engine** | Single 4 KiB block requests (`submit_batches` / `finish_batches`) | Adds **`run_slab_batches()`** (`SlabRequest` / `SlabBatch`): a sliding-window PRP-list multi-page NVMe engine streaming contiguous extents up to 512 KiB per NVMe command while reusing existing link staging slots (zero kernel ABI changes) |
+| **Queue reuse & benchmarking** | Local DRAM queues stay dirty after process exit until target reinit | Resets local DRAM NVMe queues cleanly on file release so repeated runs and container restarts reuse the same QID cleanly; adds **`examples/cuda/bench_local.cc`** multi-queue 4 KiB + slab benchmark |
+
+---
+
+## What It Can Be Used For
+
+- **3-Tier LLM Offload (`VRAM → Bounded Host RAM → Raw NVMe`):** Offload massive embedding / Per-Layer Embedding (PLE) tables (e.g., 48+ GiB FP8 n-gram tables in Qwen3.8-Flash-Next) or MoE expert weights directly to a dedicated NVMe SSD. By pairing MFlashKV with a strictly bounded userspace RAM cache, inference avoids Linux `mmap` page-fault storms, unbounded OS page-cache growth, and swap thrashing while delivering low, predictable per-step latency.
+- **High-Throughput Weight, Checkpoint & Tensor Streaming:** Use `run_slab_batches()` to stream contiguous multi-block tensor extents (64–512 KiB per NVMe command) straight between GPU memory and raw NVMe without filesystem or per-I/O syscall overhead.
+- **GPU-Driven KV-Cache Tiering:** Issue fine-grained 4 KiB random reads and writes (`submit_batches` / `finish_batches`) directly from CUDA streams and CUDA Graphs.
+- **Accessible Workstation & Homelab Research:** Run GPU-initiated NVMe I/O on widely available GPUs (Tesla V100, RTX 20/30/40/50, A100/A6000) and off-the-shelf M.2 NVMe SSDs with no RDMA NIC, DOCA SDK, or enterprise-only drive required.
+
+---
+
+## Quick User Guide: Normal NVMe Hardware
+
+This guide walks through configuring `MFlashKV-sm70` in **local mode** (`TRANSPORT=local`) on a standard Linux workstation with an NVIDIA GPU (SM70+) and a **dedicated, spare NVMe SSD**.
+
+> **Warning: Use a dedicated spare NVMe SSD—never your OS drive.**
+> Unbinding a controller removes all `/dev/nvme*` block devices and filesystems on that drive while the module is loaded. Read-only access preserves existing data, but **any write (`write`, `bench_local`, or application writes) directly overwrites raw 4 KiB LBAs starting at LBA 0 and will destroy partitions/filesystems on that drive.**
+
+### Prerequisites
+
+- **OS / Kernel:** Linux x86-64 with `getconf PAGESIZE` = `4096` and matching kernel headers (`linux-headers-$(uname -r)`).
+- **GPU & CUDA:** NVIDIA GPU SM70 or newer + CUDA Toolkit 12.2+.
+  - *Volta (`sm_70`, e.g., V100) note:* Use **CUDA 12.8 or earlier** (CUDA 13 dropped `sm_70` codegen). On newer distros with GCC 15+, pass `CXX=g++-14` (or another NVCC-supported host compiler).
+- **NVMe SSD:** Any NVMe drive you can safely take offline (consumer or enterprise, DRAM or DRAM-less).
+
+### Step 1: Identify your spare NVMe SSD (`BDF` and `Serial`)
+
+Find the PCI Bus-Device-Function (`SSD_BDF`) and serial number (`SSD_SERIAL`) of your spare NVMe drive, and confirm nothing is mounted or swapping on it:
+
+```bash
+lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINTS
+nvme list   # optional, if nvme-cli is installed
+```
+
+Suppose your spare drive is `nvme1`:
+
+```bash
+export SSD_DEV=nvme1
+export SSD_BDF=$(basename "$(readlink -f /sys/class/nvme/${SSD_DEV}/device)")
+export SSD_SERIAL=$(cat "/sys/class/nvme/${SSD_DEV}/serial" | xargs)
+echo "Target SSD: BDF=$SSD_BDF  SERIAL=$SSD_SERIAL"
+
+# Double-check nothing on this controller is mounted or used as swap
+findmnt -S "/dev/${SSD_DEV}*" || true
+swapon --show | grep "$SSD_DEV" || true
+```
+
+### Step 2: Unbind the SSD from Linux's native `nvme` driver
+
+Unmount any filesystems on the drive first, then unbind it from the kernel `nvme` driver:
+
+```bash
+echo "$SSD_BDF" | sudo tee /sys/bus/pci/drivers/nvme/unbind
+```
+
+### Step 3: Build the local kernel module and CUDA initiator
+
+No RDMA, OFED, or DOCA packages are needed for local mode.
+
+```bash
+# 1. Build the local NVMe target kernel module + target_ctl
+make target TRANSPORT=local
+
+# 2. Build libmflashkv_cuda.a and local tools (read, write, bench_local)
+#    Adjust ARCH for your GPU: sm_70 (V100), sm_75 (Turing), sm_80/86 (Ampere),
+#    sm_89 (Ada), sm_90 (Hopper), sm_120 (Blackwell).
+make -j cuda-local ARCH=sm_70 DEPTH=256
+
+# Example for V100 on a host with CUDA 12.8 + g++-14:
+# make -j cuda-local CUDA=/usr/local/cuda-12.8 CXX=g++-14 ARCH=sm_70 DEPTH=256
+```
+
+Artifacts are written to `build/cuda-local/<ARCH>/d<DEPTH>/` (`libmflashkv_cuda.a`, `read`, `write`, `bench_local`).
+
+### Step 4: Load `mflashkv_target.ko`
+
+Load the kernel module for your unbound SSD. Choose flags matching your SSD and kernel:
+
+| Module parameter | When to set it |
+|---|---|
+| `bdfs="$SSD_BDF" serials="$SSD_SERIAL"` | **Required.** Authenticates the exact controller to claim. |
+| `allow_any_vendor=1` | **Required for most consumer/non-whitelisted SSDs** (Crucial, WD, Samsung/Kioxia/Phison/MAXIO, etc.). |
+| `enable_hmb=1` | Recommended for **DRAM-less NVMe SSDs** (allocates up to 64 MiB Host Memory Buffer for FTL metadata). Harmless no-op if the drive does not request HMB. |
+| `shadow_db=1` | **Required on Linux 6.12+/7.x** (where `cudaHostRegisterIoMemory` is unavailable in NVIDIA drivers) and on consumer motherboards/PCIe topologies without direct GPU→NVMe MMIO BAR writes. |
+| `queue_count=8` | Consumer NVMe drives typically support 4–16 I/O queue pairs (not the enterprise default of 160). If too high, `dmesg` reports the drive's exact limit. |
+| `queue_depth=256` | Matches `DEPTH=256` from the CUDA build (valid values: `256`, `512`, `1024`, `2048`). |
+
+```bash
+sudo insmod target/mflashkv_target.ko \
+    bdfs="$SSD_BDF" \
+    serials="$SSD_SERIAL" \
+    allow_any_vendor=1 \
+    enable_hmb=1 \
+    shadow_db=1 \
+    queue_count=8 \
+    queue_depth=256
+
+# Verify takeover and HMB / queue setup in kernel logs
+dmesg | grep -i mflashkv | tail -n 20
+ls -l /dev/mflashkv_target
+```
+
+> **Tip:** On Volta (`sm_70`) and consumer platforms without GPU-peer DMA from the SSD, keep the default DRAM staging (`hbm=0`).
+
+### Step 5: Smoke test and benchmark
+
+**Safe read-only test** (reads 4 KiB LBA 0 from controller `0`, QID `1`, on GPU `0` without modifying the SSD):
+
+```bash
+sudo build/cuda-local/sm_70/d256/read --local 0 0 1 0 /tmp/lba0.bin
+ls -lh /tmp/lba0.bin
+```
+
+**Multi-queue throughput & IOPS benchmark** (**destructive — overwrites the first `SIZE_MB` of the SSD**):
+
+```bash
+# Usage: bench_local [GPU=0] [INDEX=0] [QUEUES=4] [SIZE_MB=64]
+sudo build/cuda-local/sm_70/d256/bench_local 0 0 4 64
+```
+
+`bench_local` validates data integrity and reports sequential/random 4 KiB IOPS as well as multi-page slab streaming bandwidth (`run_slab_batches`).
+
+### Step 6: Using `/dev/mflashkv_target` inside Docker
+
+Pass the target character device, `CAP_SYS_RAWIO` (required to claim a queue and map doorbells), and unlimited `memlock`:
+
+```bash
+docker run --gpus all \
+    --device /dev/mflashkv_target \
+    --cap-add SYS_RAWIO \
+    --ulimit memlock=-1 \
+    ...
+```
+
+### Step 7: Clean shutdown and restoring the SSD to Linux
+
+Close all processes using `/dev/mflashkv_target`, stop the target controller, unload the module, and rebind the native `nvme` driver:
+
+```bash
+sudo target/target_ctl stop 0
+sudo rmmod mflashkv_target
+echo "$SSD_BDF" | sudo tee /sys/bus/pci/drivers/nvme/bind
+
+# Confirm the drive is back under Linux
+lsblk -o NAME,SIZE,MODEL,SERIAL
+```
+
+---
+
+## Architecture & Upstream Reference
 
 | Initiator | Data path | Public headers |
 |---|---|---|
-| [NVIDIA CUDA](#cuda) | A GPU warp drives a local NVMe queue or a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
+| [NVIDIA CUDA](#cuda-roce--remote) | A GPU warp drives a local NVMe queue (SM70+ via DRAM staging or SM90+ with TMA/HBM) or a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
 The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
-## SSD access while the target module is active
+### SSD access while the target module is active
 
 The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
 
 **Taking over the controller preserves the data on the SSD.** Module startup and shutdown reinitialize the controller and its in-memory queues without formatting or erasing the media. After a read-only session, stop the target, unload the module and rebind the native driver. Linux can then rediscover the original partitions and mount any previously intact filesystems.
 
-**A write overwrites the selected block.** The `write` example bypasses the filesystem and counts 4 KiB blocks from the start of namespace 1. A block can hold file contents, a partition table or filesystem metadata. Overwriting metadata can make the entire filesystem unmountable. Rebinding the driver cannot undo a write. Run the write example on a dedicated offline SSD whose contents you can overwrite. [Target configuration](target/README.md)
+**A write overwrites the selected block.** The `write` example bypasses the filesystem and counts 4 KiB blocks from the start of namespace 1. A block can hold file contents, a partition table or filesystem metadata. Overwriting metadata can make the entire filesystem unmountable. Rebinding the driver cannot undo a write. Run write tests on a dedicated offline SSD whose contents you can overwrite. [Target configuration](target/README.md)
 
-## Build
+### Build Matrix
 
-Run `make` to list the available targets. Each initiator target builds its library and both block I/O examples using its own SDK.
+Run `make` to list the available targets. Each initiator target builds its library and block I/O examples using its own SDK.
 
 | Component | Requirements | Command |
 |---|---|---|
-| CUDA local | Linux x86-64, Hopper or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
-| CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| CUDA local (SM70+) | Linux x86-64, Volta (SM70) or newer GPU, C++17, CUDA Toolkit 12.2+ (12.8 max for SM70) | `make -j cuda-local ARCH=sm_70 DEPTH=256` |
+| CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support | `make -j cuda DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
-| SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (local uses the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
+| SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (`local` uses only the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
 
-## Examples
+### Examples
 
 Run commands from the repository root. Each example uses controller index 0, queue ID 1, and a zero-based 4 KiB block number in namespace 1. Before loading a target, confirm that `getconf PAGESIZE` reports 4096 on the SSD host, verify `SSD_BDF` and `SSD_SERIAL`, then unbind the offline controller from its native driver and prevent automatic rebinding. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys. [Target configuration](target/README.md)
 
-### CUDA
+#### CUDA (RoCE / Remote)
 
-The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples run a CUDA Graph. The commands below use a remote verbs target. For an SSD on the GPU host, see [Local SSD](#local-ssd).
+The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples run a CUDA Graph. The commands below use a remote verbs target. For a local SSD on the GPU host, see the [Quick User Guide](#quick-user-guide-normal-nvme-hardware) above.
 
-1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read` and `write` in `build/cuda/sm_90/d256/`. A space-separated list builds native code for each architecture and PTX for the first. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Build callers with the same `MFLASHKV_IO_DEPTH`.
+1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read`, `write` and `bench_local` in `build/cuda/sm_90/d256/`. A space-separated list builds native code for each architecture and PTX for the first. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Build callers with the same `MFLASHKV_IO_DEPTH`.
 
    ```sh
    make -j cuda DEPTH=256
@@ -79,22 +244,15 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
    target/target_ctl connect 0 1 "$RUN_DIRECTORY/peer.bin"
    ```
 
-#### Local SSD
+#### Local SSD (Hopper TMA / HBM Notes)
 
-The default CUDA target (`TRANSPORT=verbs`) serves local and RoCE links on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `cuda::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default CUDA target (`TRANSPORT=verbs`) serves local and RoCE links on separate QIDs of the same SSD. For local access alone, `make target TRANSPORT=local` builds without RDMA dependencies.
 
-On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. By default, `finish` takes a CQ snapshot, loads the wave's staging slots into shared memory with Hopper TMA, and scatters the pages to their request addresses using 16 warps. If the snapshot is incomplete, the next pass copies only the slots still awaiting a completion.
+On Hopper (`sm_90+`) builds without `-DMFLASHKV_NO_TMA`, `finish` takes a CQ snapshot, loads the wave's staging slots into shared memory with Hopper TMA, and scatters the pages to their request addresses using 16 warps. On SM70–SM89 builds (`-DMFLASHKV_NO_TMA`), `finish` uses a direct warp-coalesced 128-bit copy path requiring <256 B of shared memory.
 
-```sh
-make -j cuda-local DEPTH=256
-make target TRANSPORT=local
-sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
-sudo build/cuda-local/sm_90/d256/read --local "$GPU" 0 1 "$BLOCK" output.bin
-```
+Slots default to DRAM. For GPU HBM on platforms that support SSD peer DMA and GPU ordering of incoming writes, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. Close local links before stopping the target.
 
-For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA and GPU ordering of incoming writes. The helper owns the HBM allocation for the session. Close the local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
-
-### Ascend
+#### Ascend
 
 The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) examples use AIV/UDMA and a DRAM-backed target on the same host. They run two ACLSHMEM ranks on distinct ACL device ordinals. Rank 0 (`DEVICE`) owns the link. Rank 1 (`PEER_DEVICE`) participates in symmetric allocation and runtime setup and teardown.
 
@@ -122,7 +280,7 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
 
 3. Set `PHYSICAL_DEVICE` to the HCCP device ID for rank 0 and `NPU_EID` to its source EID in IPv6 text form. Set `BLOCK` to the decimal block number. Both ranks use the same free bootstrap port and endpoint.
 
-   ```bash
+   ```sh
    export SHMEM_UID_SESSION_ID=127.0.0.1:49001
    run_block() {
        local exe="$1" file="$2" peer rc=0
@@ -138,11 +296,11 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
 
 4. Choose one command per freshly prepared queue. A read creates or replaces `output.bin` after successful completion. A write overwrites the selected block with the 4096 bytes in `input.bin`. Before reusing the queue, stop and reinitialize the target and prepare a fresh endpoint file. Choose a free port in `SHMEM_UID_SESSION_ID` for each new pair of ranks.
 
-   ```bash
+   ```sh
    run_block build/ascend/read output.bin
    ```
 
-   ```bash
+   ```sh
    run_block build/ascend/write input.bin
    ```
 
