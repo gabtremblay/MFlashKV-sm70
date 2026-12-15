@@ -183,6 +183,12 @@ lsblk -o NAME,SIZE,MODEL,SERIAL
 
 The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
+### Upstream News
+
+- **[2026/12/14]** Released [PureLRU](#cuda-purelru), a standalone, high-performance LRU cache manager for GPUs.
+- **[2026/12/10]** Added [GPU-initiated local NVMe I/O](#quick-user-guide-normal-nvme-hardware). GPUs can now manage NVMe queues directly without an RDMA NIC.
+- **[2026/12/06]** Open-sourced MFlashKV with support for [NVIDIA CUDA over RoCEv2](#cuda-roce--remote) and [Ascend AIV over UDMA](#ascend).
+
 ### SSD access while the target module is active
 
 The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
@@ -197,11 +203,27 @@ Run `make` to list the available targets. Each initiator target builds its libra
 
 | Component | Requirements | Command |
 |---|---|---|
+| [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Ampere/Hopper+ GPU (`__reduce_add_sync`) | `make -j lru-cuda` |
 | CUDA local (SM70+) | Linux x86-64, Volta (SM70) or newer GPU, C++17, CUDA Toolkit 12.2+ (12.8 max for SM70) | `make -j cuda-local ARCH=sm_70 DEPTH=256` |
-| CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support | `make -j cuda DEPTH=256` |
+| CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (`local` uses only the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
+
+### CUDA PureLRU
+
+[PureLRU](include/mflashkv/lru/cuda.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
+
+```sh
+make lru-cuda ARCH=sm_90
+```
+
+Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv::cuda`.
+
+1. Create an empty pool with `create_lru`. Use `seed_lru` to describe pages already in memory, in order from least to most recently used.
+2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.
+3. Use the returned slots, miss flags and optional evicted keys to move data. The directory reflects reservations immediately. Order the corresponding fills before consuming the data. Device code can query `lru_view` without updating recency.
+4. Finish outstanding work and retire graphs that reference the pool before calling `destroy_lru`.
 
 ### Examples
 

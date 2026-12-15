@@ -1,9 +1,10 @@
 .DEFAULT_GOAL := help
-.PHONY: help cuda cuda-local ascend ascend950 all examples target target-hbm clean
+.PHONY: help cuda cuda-local lru-cuda ascend ascend950 all examples target target-hbm clean
 
 help:
 	@echo "make cuda                      Build the CUDA library and read/write examples"
 	@echo "make cuda-local                Build CUDA with local NVMe support only"
+	@echo "make lru-cuda                  Build the standalone CUDA PureLRU library"
 	@echo "make target TRANSPORT=local    Build the CUDA SSD target without RDMA dependencies"
 	@echo "make ascend                    Build the Ascend library and read/write examples"
 	@echo "make target TRANSPORT=verbs    Build the CUDA SSD target with local and RoCE access"
@@ -15,6 +16,9 @@ cuda ascend:
 
 cuda-local:
 	$(MAKE) -C src/cuda LOCAL_ONLY=1 $(if $(BUILD),BUILD="$(abspath $(BUILD))")
+
+lru-cuda:
+	$(MAKE) -C lru/cuda $(if $(BUILD),BUILD="$(abspath $(BUILD))")
 
 ascend950: ascend
 
