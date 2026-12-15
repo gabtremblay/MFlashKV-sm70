@@ -4,6 +4,8 @@
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-B45309.svg)](docs/MFlashKV-MiniMax.pdf)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus&logoColor=white)](Makefile)
 [![CUDA: SM70+](https://img.shields.io/badge/CUDA-SM70%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#quick-user-guide-normal-nvme-hardware)
+[![AMD HIP](https://img.shields.io/badge/AMD-HIP-ED1C24.svg?logo=amd&logoColor=white)](#hip)
+[![MUSA: mp_31](https://img.shields.io/badge/MUSA-mp__31-6741A5.svg)](#musa)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
 [![NVMe: 4 KiB + Multi-Page Slabs](https://img.shields.io/badge/NVMe-4_KiB_%2B_Slabs-6F42C1.svg)](API_IOLINK.md)
 
@@ -20,7 +22,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 | Area | Upstream `MiniMax-AI/MFlashKV` | This Fork (`MFlashKV-PLE-sm70`) |
 |---|---|---|
 | **CUDA GPU architectures (local)** | Hopper (`sm_90+`) only; relies on Hopper TMA (`cp.async.bulk`) and ~65 KiB dynamic shared memory | **SM70+ (`sm_70` Volta through `sm_89` Ada, plus `sm_90+`)**. Adds a warp-coalesced 128-bit (`uint4`) copy path ordered by `ld.acquire.sys.global.u64` (<256 B shared memory), auto-enabling `-DMFLASHKV_NO_TMA` when `ARCH` has no `sm_90+` targets |
-| **NVMe SSD compatibility** | Restricted to 3 default PCI vendor IDs (`0x1e3b`, `0x144d`, `0x19e5`) and enterprise drives with onboard DRAM | Adds **`allow_any_vendor=1`** (still strictly gated by explicit `bdfs` + `serials` and NVMe PCI class) and **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), plus clearer `-ENOSPC` controller queue-limit diagnostics |
+| **NVMe SSD compatibility** | Targets enterprise drives with onboard DRAM (opt-in `vendor_ids` filter) | Adds **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), clearer `-ENOSPC` controller queue-limit diagnostics, and keeps `allow_any_vendor=1` as a compatibility alias |
 | **Doorbell & Linux 6.12+/7.x support** | Requires direct GPU MMIO BAR mapping (`cudaHostRegisterIoMemory`) and pre-6.19 `dma_buf` ops | Adds opt-in **`shadow_db=1`** host-DRAM shadow doorbell with an adaptive per-queue kernel watcher thread (works on Linux 6.12+/7.x NVIDIA drivers where `cudaHostRegisterIoMemory` is unavailable and on PCIe root complexes without GPU→NVMe MMIO P2P), plus Linux 6.19+/7.x `dma_buf_attach_ops.invalidate_mappings` compatibility |
 | **Multi-page streaming engine** | Single 4 KiB block requests (`submit_batches` / `finish_batches`) | Adds **`run_slab_batches()`** (`SlabRequest` / `SlabBatch`): a sliding-window PRP-list multi-page NVMe engine streaming contiguous extents up to 512 KiB per NVMe command while reusing existing link staging slots (zero kernel ABI changes) |
 | **CUDA PureLRU** | Ampere/Hopper+ (`__reduce_add_sync`) | **SM70+**: adds a `__shfl_xor_sync` warp-reduce fallback for `__CUDA_ARCH__ < 800` so `make lru-cuda ARCH=sm_70` builds and runs on Volta/Turing |
@@ -122,7 +124,7 @@ Load the kernel module for your unbound SSD. Choose flags matching your SSD and 
 | Module parameter | When to set it |
 |---|---|
 | `bdfs="$SSD_BDF" serials="$SSD_SERIAL"` | **Required.** Authenticates the exact controller to claim. |
-| `allow_any_vendor=1` | **Required for most consumer/non-whitelisted SSDs** (Crucial, WD, Samsung/Kioxia/Phison/MAXIO, etc.). |
+| `allow_any_vendor=1` | Optional compatibility alias (all NVMe vendors are now allowed by default when `vendor_ids` is omitted). |
 | `enable_hmb=1` | Recommended for **DRAM-less NVMe SSDs** (allocates up to 64 MiB Host Memory Buffer for FTL metadata). Harmless no-op if the drive does not request HMB. |
 | `shadow_db=1` | **Required on Linux 6.12+/7.x** (where `cudaHostRegisterIoMemory` is unavailable in NVIDIA drivers) and on consumer motherboards/PCIe topologies without direct GPU→NVMe MMIO BAR writes. |
 | `queue_count=8` | Consumer NVMe drives typically support 4–16 I/O queue pairs (not the enterprise default of 160). If too high, `dmesg` reports the drive's exact limit. |
@@ -195,19 +197,23 @@ lsblk -o NAME,SIZE,MODEL,SERIAL
 | Initiator | Data path | Public headers |
 |---|---|---|
 | [NVIDIA CUDA](#cuda-roce--remote) | A GPU warp drives a local NVMe queue (SM70+ via DRAM staging or SM90+ with TMA/HBM) or a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
+| [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
+| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
-The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ### Upstream News
 
+- **[2026/12/15]** Added [Moore Threads MUSA support](#musa) for GPU-initiated NVMe reads and writes over RoCEv2.
+- **[2026/12/15]** Added [AMD HIP support](#hip) for GPU-initiated NVMe reads and writes over RoCEv2 via [ROCm XIO](https://github.com/ROCm/rocm-xio).
 - **[2026/12/14]** Released [PureLRU](#cuda-purelru), a standalone, high-performance LRU cache manager for GPUs.
-- **[2026/12/10]** Added [GPU-initiated local NVMe I/O](#quick-user-guide-normal-nvme-hardware). GPUs can now manage NVMe queues directly without an RDMA NIC.
+- **[2026/12/10]** Added [GPU-initiated local NVMe I/O](#quick-user-guide-normal-nvme-hardware) for NVIDIA GPUs without an RDMA NIC.
 - **[2026/12/06]** Open-sourced MFlashKV with support for [NVIDIA CUDA over RoCEv2](#cuda-roce--remote) and [Ascend AIV over UDMA](#ascend).
 
 ### SSD access while the target module is active
 
-The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
+The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. By default, the target accepts NVMe controllers from any vendor. Use [`vendor_ids`](target/README.md#shared-controller-parameters) to restrict the allowed vendors. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
 
 **Taking over the controller preserves the data on the SSD.** Module startup and shutdown reinitialize the controller and its in-memory queues without formatting or erasing the media. After a read-only session, stop the target, unload the module and rebind the native driver. Linux can then rediscover the original partitions and mount any previously intact filesystems.
 
@@ -222,8 +228,10 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2+ (12.8 max for SM70), Volta (SM70) or newer GPU | `make -j lru-cuda ARCH=sm_70` |
 | CUDA local (SM70+) | Linux x86-64, Volta (SM70) or newer GPU, C++17, CUDA Toolkit 12.2+ (12.8 max for SM70) | `make -j cuda-local ARCH=sm_70 DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
+| MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
-| SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (`local` uses only the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
+| SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE (`local` uses only the kernel headers). | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
 
 ### CUDA PureLRU
@@ -284,11 +292,59 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD (Hopper TMA / HBM Notes)
 
-The default CUDA target (`TRANSPORT=verbs`) serves local and RoCE links on separate QIDs of the same SSD. For local access alone, `make target TRANSPORT=local` builds without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For local access alone, `make target TRANSPORT=local` builds without RDMA dependencies.
 
 On Hopper (`sm_90+`) builds without `-DMFLASHKV_NO_TMA`, `finish` takes a CQ snapshot, loads the wave's staging slots into shared memory with Hopper TMA, and scatters the pages to their request addresses using 16 warps. On SM70–SM89 builds (`-DMFLASHKV_NO_TMA`), `finish` uses a direct warp-coalesced 128-bit copy path requiring <256 B of shared memory.
 
 Slots default to DRAM. For GPU HBM on platforms that support SSD peer DMA and GPU ordering of incoming writes, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. Close local links before stopping the target.
+
+#### HIP
+
+The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use the same remote verbs target as CUDA. The SSD host requires an `mlx5` NIC. On the initiator, the [HIP backend](https://github.com/MiniMax-AI/MFlashKV/pull/8) was tested with `mlx5` on hardware and `ionic` in emulation.
+
+1. On the initiator, build rocm-xio with the provider for the local NIC. For `mlx5`, use [`7c40284`](https://github.com/ROCm/rocm-xio/pull/243) or later. Set `ROCM_XIO` to the root of the built tree. `XIO` defaults to `~/rocm-xio` and the provider defines are read from its `build/CMakeCache.txt`. `ARCH` defaults to `native` and takes a space-separated list of GPU architectures. The defaults and `DEPTH=256` put `libmflashkv_hip.a`, `read` and `write` in `build/hip/native/d256/`.
+
+   ```sh
+   make -j hip XIO="$ROCM_XIO" DEPTH=256
+   ```
+
+2. On the SSD host, prepare the verbs target as in step 2 of the [CUDA](#cuda-roce--remote) example and copy its endpoint to `$RUN_DIRECTORY/target.bin` on the initiator.
+
+3. On the initiator, use its local GPU and HCA. rocm-xio selects the RoCEv2 GID on port 1 of that HCA. Choose one command per connection.
+
+   ```sh
+   build/hip/native/d256/read "$RUN_DIRECTORY" "$GPU" "$HCA" "$BLOCK"
+   ```
+
+   ```sh
+   build/hip/native/d256/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
+
+#### MUSA
+
+The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples use an MTT S5000 (`mp_31`) and mlx5 RoCEv2 with the same DRAM-backed verbs target as CUDA.
+
+1. Build the library and examples. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`.
+
+   ```sh
+   make -j musa DEPTH=256
+   ```
+
+2. Prepare the target and copy `target.bin` as in step 2 of the CUDA RoCE example.
+
+3. Choose one command per connection. A read saves `$RUN_DIRECTORY/block.bin`. A write overwrites the selected block with exactly 4096 bytes from `$INPUT_FILE`.
+
+   ```sh
+   build/musa/mp_31/d256/read "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK"
+   ```
+
+   ```sh
+   build/musa/mp_31/d256/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
 
 #### Ascend
 

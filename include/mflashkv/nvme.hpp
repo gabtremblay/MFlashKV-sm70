@@ -8,7 +8,7 @@
 
 namespace mflashkv::nvme {
 // Portable NVMe protocol layouts, not application request descriptors.
-// All multi-byte fields are little endian on both backends.
+// All multi-byte fields are little endian.
 struct alignas(16) Command {
     uint8_t opcode;
     uint8_t flags;
@@ -37,12 +37,15 @@ struct alignas(16) Completion {
 inline constexpr uint8_t kWrite = 0x01;
 inline constexpr uint8_t kRead = 0x02;
 inline constexpr uint16_t kForceUnitAccess = 1u << 14;
-// NVMe Base advises against CID 0xffff; some controllers reject it. Both
-// accelerator paths allocate from [0, 65534] and use the same wrap arithmetic.
-#if defined(__CUDACC__)
+// NVMe Base advises against CID 0xffff and some controllers reject it.
+// All backends allocate from [0, 65534] and use the same wrap arithmetic.
+#if defined(__CUDACC__) || defined(__MUSACC__)
 #define MFLASH_NVME_FN __host__ __device__
 #elif defined(__CCE_AICORE__)
 #define MFLASH_NVME_FN __aicore__
+#elif defined(__HIP__)
+// Spelled as attributes so this header does not depend on HIP include order.
+#define MFLASH_NVME_FN __attribute__((host)) __attribute__((device))
 #else
 #define MFLASH_NVME_FN
 #endif

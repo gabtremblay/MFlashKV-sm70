@@ -43,11 +43,9 @@ static char *bdfs[MFLASHKV_MAX_TARGETS],*serials[MFLASHKV_MAX_TARGETS];
 static unsigned int nbdfs,nserials;
 module_param_array(bdfs,charp,&nbdfs,0400);
 module_param_array(serials,charp,&nserials,0400);
-/* PCI vendors the target may take over. bdfs and serials still select each
- * controller; this list only bounds which vendors are accepted. */
 #define KT_MAX_VENDORS 16
-static unsigned int vendor_ids[KT_MAX_VENDORS]={0x1e3b,0x144d,PCI_VENDOR_ID_HUAWEI};
-static unsigned int nvendor_ids=3;
+static unsigned int vendor_ids[KT_MAX_VENDORS];
+static unsigned int nvendor_ids;
 static bool allow_any_vendor;
 static bool enable_hmb;
 #ifdef MFLASHKV_TARGET_LOCAL
@@ -58,13 +56,13 @@ MODULE_PARM_DESC(shadow_db,"Expose a host-DRAM shadow doorbell page with a kerne
 module_param_array(vendor_ids,uint,&nvendor_ids,0400);
 module_param(allow_any_vendor,bool,0400);
 module_param(enable_hmb,bool,0400);
-MODULE_PARM_DESC(vendor_ids,"Accepted NVMe PCI vendor IDs (up to 16), replacing the default 0x1e3b,0x144d,0x19e5");
-MODULE_PARM_DESC(allow_any_vendor,"Allow any PCI_CLASS_STORAGE_EXPRESS NVMe vendor matching bdfs and serials");
+MODULE_PARM_DESC(vendor_ids,"Optional NVMe PCI vendor filter (up to 16 IDs, all vendors allowed by default)");
+MODULE_PARM_DESC(allow_any_vendor,"Compatibility alias: allow any PCI_CLASS_STORAGE_EXPRESS NVMe vendor matching bdfs and serials");
 MODULE_PARM_DESC(enable_hmb,"Allocate NVMe Host Memory Buffer (up to 64 MiB) when supported by DRAM-less SSDs");
 static bool vendor_allowed(unsigned short vendor)
 {
     unsigned int i;
-    if(allow_any_vendor)return true;
+    if(!nvendor_ids || allow_any_vendor)return true;
     for(i=0;i<nvendor_ids;i++)if(vendor_ids[i]==vendor)return true;
     return false;
 }
@@ -800,7 +798,6 @@ static int __init target_init(void)
 #endif
     if(!queue_count || queue_count>MFLASHKV_QPS || nqueue_depths>queue_count)return -EINVAL;
     if(!nbdfs || nbdfs!=nserials)return -EINVAL;
-    if(!nvendor_ids)return -EINVAL;
     for(i=0;i<nvendor_ids;i++)if(!vendor_ids[i] || vendor_ids[i]>0xfffe)return -EINVAL;
     if(!strcmp(arbitration,"wrr"))use_wrr=true;
     else if(strcmp(arbitration,"rr"))return -EINVAL;
