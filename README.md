@@ -37,6 +37,21 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 
 ---
 
+## What It Translates To in Practice
+
+For a single user running an AI agent, `31.2M` cached KV tokens (`1.33M` VRAM + `0.67M` RAM + `29.18M` NVMe, e.g., Qwen3.8-Flash-Next AWQ on 4× V100 with a 350 GiB raw-NVMe cold KV tier alongside the 48.8 GiB PLE table) does **not** make a single conversation longer than `512K` or speed up active token generation — instead, it turns **session switching, subagents, and returning to old threads** from tens of seconds of waiting into near-instant resumes.
+
+| Scenario (Agent Workload) | VRAM only (`1.33M` tok) | With `350 GiB` MFlashKV (`31.2M` tok) |
+|---|---|---|
+| **Max single conversation** | `512K` tokens | `512K` tokens (unchanged) |
+| **Simultaneous warm 100K-tok threads** | ~10–13 threads before eviction | **~300 threads** kept warm for the server's entire uptime |
+| **Simultaneous full 512K-tok threads** | 2.5 threads | **~59 full 512K threads** |
+| **Resuming an older 100K-tok thread** | Evicted → **~30 s** cold prefill (`~3.5K tok/s`) | Reload `60` blocks (`1.22 GiB`) off NVMe → **~0.6–1.0 s** TTFT (~35× faster) |
+| **Resuming an older 250K-tok thread** | Evicted → **~75–90 s** cold prefill | Reload `150` blocks (`3.06 GiB`) off NVMe → **~1.5–2.5 s** TTFT |
+| **Heavy subagent / cron fan-out** | Subagents blow away your main coding thread's KV | Main threads quietly spill to NVMe and snap back in ~1 s when you return |
+
+---
+
 ## Quick User Guide: Normal NVMe Hardware
 
 This guide walks through configuring `MFlashKV-PLE-sm70` in **local mode** (`TRANSPORT=local`) on a standard Linux workstation with an NVIDIA GPU (SM70+) and a **dedicated, spare NVMe SSD**.
