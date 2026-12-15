@@ -23,6 +23,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 | **NVMe SSD compatibility** | Restricted to 3 default PCI vendor IDs (`0x1e3b`, `0x144d`, `0x19e5`) and enterprise drives with onboard DRAM | Adds **`allow_any_vendor=1`** (still strictly gated by explicit `bdfs` + `serials` and NVMe PCI class) and **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), plus clearer `-ENOSPC` controller queue-limit diagnostics |
 | **Doorbell & Linux 6.12+/7.x support** | Requires direct GPU MMIO BAR mapping (`cudaHostRegisterIoMemory`) and pre-6.19 `dma_buf` ops | Adds opt-in **`shadow_db=1`** host-DRAM shadow doorbell with an adaptive per-queue kernel watcher thread (works on Linux 6.12+/7.x NVIDIA drivers where `cudaHostRegisterIoMemory` is unavailable and on PCIe root complexes without GPU→NVMe MMIO P2P), plus Linux 6.19+/7.x `dma_buf_attach_ops.invalidate_mappings` compatibility |
 | **Multi-page streaming engine** | Single 4 KiB block requests (`submit_batches` / `finish_batches`) | Adds **`run_slab_batches()`** (`SlabRequest` / `SlabBatch`): a sliding-window PRP-list multi-page NVMe engine streaming contiguous extents up to 512 KiB per NVMe command while reusing existing link staging slots (zero kernel ABI changes) |
+| **CUDA PureLRU** | Ampere/Hopper+ (`__reduce_add_sync`) | **SM70+**: adds a `__shfl_xor_sync` warp-reduce fallback for `__CUDA_ARCH__ < 800` so `make lru-cuda ARCH=sm_70` builds and runs on Volta/Turing |
 | **Queue reuse & benchmarking** | Local DRAM queues stay dirty after process exit until target reinit | Resets local DRAM NVMe queues cleanly on file release so repeated runs and container restarts reuse the same QID cleanly; adds **`examples/cuda/bench_local.cc`** multi-queue 4 KiB + slab benchmark |
 
 ---
@@ -203,7 +204,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 
 | Component | Requirements | Command |
 |---|---|---|
-| [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Ampere/Hopper+ GPU (`__reduce_add_sync`) | `make -j lru-cuda` |
+| [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2+ (12.8 max for SM70), Volta (SM70) or newer GPU | `make -j lru-cuda ARCH=sm_70` |
 | CUDA local (SM70+) | Linux x86-64, Volta (SM70) or newer GPU, C++17, CUDA Toolkit 12.2+ (12.8 max for SM70) | `make -j cuda-local ARCH=sm_70 DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
@@ -215,10 +216,10 @@ Run `make` to list the available targets. Each initiator target builds its libra
 [PureLRU](include/mflashkv/lru/cuda.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
 
 ```sh
-make lru-cuda ARCH=sm_90
+make lru-cuda ARCH=sm_70   # or sm_80, sm_89, sm_90, sm_120
 ```
 
-Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv::cuda`.
+Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/<ARCH>/libmflashkv_lru_cuda.a`. The API lives in `mflashkv::cuda`.
 
 1. Create an empty pool with `create_lru`. Use `seed_lru` to describe pages already in memory, in order from least to most recently used.
 2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.

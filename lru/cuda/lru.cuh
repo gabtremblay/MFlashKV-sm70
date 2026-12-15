@@ -75,6 +75,19 @@ __device__ __forceinline__ int scan(int x, Shared& s, int& total) {
     return before + v - x;
 }
 
+// Warp-wide sum matching __reduce_add_sync(kWarpMask, v) on SM80+ and falling
+// back to warp shuffles on Volta/Turing (SM70/SM75).
+__device__ __forceinline__ int warp_reduce_add(unsigned mask, int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(mask, v);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += __shfl_xor_sync(mask, v, offset);
+    return v;
+#endif
+}
+
 // Each warp reads the active warp counts in parallel and computes its own prefix.
 // The counted CTA barrier also publishes the accumulated hit buckets. All reads
 // of the scan scratch finish before the ensuing grid barrier and its reuse.
@@ -88,7 +101,7 @@ __device__ __forceinline__ int reserve_single_key_misses(bool miss, Shared& s, i
     total = __syncthreads_count(miss);
     if (threadIdx.x == 0)
         s.base = total ? atomicAdd(global_misses, total) : 0;
-    const int before_warp = __reduce_add_sync(kWarpMask, lane < warp ? s.partial[lane] : 0);
+    const int before_warp = warp_reduce_add(kWarpMask, lane < warp ? s.partial[lane] : 0);
     return before_warp + __popc(mask & ((1u << lane) - 1u));
 }
 
@@ -526,8 +539,8 @@ __device__ __forceinline__ void access_batch(Pool p, const int* keys, int* out, 
     // contiguous old-order interval while returning retired IDs to the pool.
     const int lower = lane < nw ? p.scratch[kRetiredByCta + lane] : 0;
     const int upper = lane + 32 < nw ? p.scratch[kRetiredByCta + lane + 32] : 0;
-    const int total_removed = __reduce_add_sync(kWarpMask, lower + upper);
-    int prefix = __reduce_add_sync(kWarpMask, (lane < w ? lower : 0) + (lane + 32 < w ? upper : 0));
+    const int total_removed = warp_reduce_add(kWarpMask, lower + upper);
+    int prefix = warp_reduce_add(kWarpMask, (lane < w ? lower : 0) + (lane + 32 < w ? upper : 0));
     if (total_removed && total_removed == empty_prefix) {
         for (int i = w * kThreads + t; i < total; i += nw * kThreads) {
             int id = order[i];
