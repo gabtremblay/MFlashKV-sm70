@@ -1,4 +1,4 @@
-# MFlashKV-sm70
+# MFlashKV-PLE-sm70
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-007EC6.svg)](LICENSE)
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-B45309.svg)](docs/MFlashKV-MiniMax.pdf)
@@ -9,7 +9,7 @@
 
 [Read the upstream paper (PDF)](docs/MFlashKV-MiniMax.pdf) · [SM70 & regular NVMe porting notes](PORTING_SM70_NVME.md) · [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
-**MFlashKV-sm70** is a fork of [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) that brings GPU-driven raw NVMe block I/O to **pre-Hopper NVIDIA GPUs (Volta SM70 through Ada SM89, as well as SM90+)**, **standard consumer/enterprise and DRAM-less NVMe SSDs**, and **modern Linux 6.12+/7.x kernels**—without requiring Hopper TMA, enterprise-only SSD whitelists, DOCA, or RDMA/RoCE hardware for local SSD access.
+**MFlashKV-PLE-sm70** is a fork of [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) that brings GPU-driven raw NVMe block I/O to **pre-Hopper NVIDIA GPUs (Volta SM70 through Ada SM89, as well as SM90+)**, **standard consumer/enterprise and DRAM-less NVMe SSDs**, and **modern Linux 6.12+/7.x kernels**—without requiring Hopper TMA, enterprise-only SSD whitelists, DOCA, or RDMA/RoCE hardware for local SSD access.
 
 MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork, contiguous multi-page slabs) directly on an NVMe SSD. Each `IoLink` owns one NVMe I/O queue pair, driven directly from a CUDA stream or CUDA Graph, while the `mflashkv_target.ko` Linux kernel module owns the controller and exports its queues, staging slots, and doorbells via `/dev/mflashkv_target`.
 
@@ -17,7 +17,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 
 ## What's Different in This Fork
 
-| Area | Upstream `MiniMax-AI/MFlashKV` | This Fork (`MFlashKV-sm70`) |
+| Area | Upstream `MiniMax-AI/MFlashKV` | This Fork (`MFlashKV-PLE-sm70`) |
 |---|---|---|
 | **CUDA GPU architectures (local)** | Hopper (`sm_90+`) only; relies on Hopper TMA (`cp.async.bulk`) and ~65 KiB dynamic shared memory | **SM70+ (`sm_70` Volta through `sm_89` Ada, plus `sm_90+`)**. Adds a warp-coalesced 128-bit (`uint4`) copy path ordered by `ld.acquire.sys.global.u64` (<256 B shared memory), auto-enabling `-DMFLASHKV_NO_TMA` when `ARCH` has no `sm_90+` targets |
 | **NVMe SSD compatibility** | Restricted to 3 default PCI vendor IDs (`0x1e3b`, `0x144d`, `0x19e5`) and enterprise drives with onboard DRAM | Adds **`allow_any_vendor=1`** (still strictly gated by explicit `bdfs` + `serials` and NVMe PCI class) and **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), plus clearer `-ENOSPC` controller queue-limit diagnostics |
@@ -39,7 +39,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 
 ## Quick User Guide: Normal NVMe Hardware
 
-This guide walks through configuring `MFlashKV-sm70` in **local mode** (`TRANSPORT=local`) on a standard Linux workstation with an NVIDIA GPU (SM70+) and a **dedicated, spare NVMe SSD**.
+This guide walks through configuring `MFlashKV-PLE-sm70` in **local mode** (`TRANSPORT=local`) on a standard Linux workstation with an NVIDIA GPU (SM70+) and a **dedicated, spare NVMe SSD**.
 
 > **Warning: Use a dedicated spare NVMe SSD—never your OS drive.**
 > Unbinding a controller removes all `/dev/nvme*` block devices and filesystems on that drive while the module is loaded. Read-only access preserves existing data, but **any write (`write`, `bench_local`, or application writes) directly overwrites raw 4 KiB LBAs starting at LBA 0 and will destroy partitions/filesystems on that drive.**
