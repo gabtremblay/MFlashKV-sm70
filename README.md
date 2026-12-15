@@ -22,7 +22,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks (and, in this fork
 | Area | Upstream `MiniMax-AI/MFlashKV` | This Fork (`MFlashKV-PLE-sm70`) |
 |---|---|---|
 | **CUDA GPU architectures (local)** | Hopper (`sm_90+`) only; relies on Hopper TMA (`cp.async.bulk`) and ~65 KiB dynamic shared memory | **SM70+ (`sm_70` Volta through `sm_89` Ada, plus `sm_90+`)**. Adds a warp-coalesced 128-bit (`uint4`) copy path ordered by `ld.acquire.sys.global.u64` (<256 B shared memory), auto-enabling `-DMFLASHKV_NO_TMA` when `ARCH` has no `sm_90+` targets |
-| **NVMe SSD compatibility** | Targets enterprise drives with onboard DRAM (opt-in `vendor_ids` filter) | Adds **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202), clearer `-ENOSPC` controller queue-limit diagnostics, and keeps `allow_any_vendor=1` as a compatibility alias |
+| **NVMe SSD compatibility** | Targets enterprise drives with onboard DRAM (opt-in `vendor_ids` filter) | Adds **`enable_hmb=1`** (allocates up to 64 MiB Host Memory Buffer for DRAM-less consumer NVMe drives such as MAXIO MAP1202) and clearer `-ENOSPC` controller queue-limit diagnostics |
 | **Doorbell & Linux 6.12+/7.x support** | Requires direct GPU MMIO BAR mapping (`cudaHostRegisterIoMemory`) and pre-6.19 `dma_buf` ops | Adds opt-in **`shadow_db=1`** host-DRAM shadow doorbell with an adaptive per-queue kernel watcher thread (works on Linux 6.12+/7.x NVIDIA drivers where `cudaHostRegisterIoMemory` is unavailable and on PCIe root complexes without GPU→NVMe MMIO P2P), plus Linux 6.19+/7.x `dma_buf_attach_ops.invalidate_mappings` compatibility |
 | **Multi-page streaming engine** | Single 4 KiB block requests (`submit_batches` / `finish_batches`) | Adds **`run_slab_batches()`** (`SlabRequest` / `SlabBatch`): a sliding-window PRP-list multi-page NVMe engine streaming contiguous extents up to 512 KiB per NVMe command while reusing existing link staging slots (zero kernel ABI changes) |
 | **CUDA PureLRU** | Ampere/Hopper+ (`__reduce_add_sync`) | **SM70+**: adds a `__shfl_xor_sync` warp-reduce fallback for `__CUDA_ARCH__ < 800` so `make lru-cuda ARCH=sm_70` builds and runs on Volta/Turing |
@@ -123,8 +123,7 @@ Load the kernel module for your unbound SSD. Choose flags matching your SSD and 
 
 | Module parameter | When to set it |
 |---|---|
-| `bdfs="$SSD_BDF" serials="$SSD_SERIAL"` | **Required.** Authenticates the exact controller to claim. |
-| `allow_any_vendor=1` | Optional compatibility alias (all NVMe vendors are now allowed by default when `vendor_ids` is omitted). |
+| `bdfs="$SSD_BDF" serials="$SSD_SERIAL"` | **Required.** Authenticates the exact controller to claim (all NVMe PCI vendors are accepted by default unless restricted via `vendor_ids=...`). |
 | `enable_hmb=1` | Recommended for **DRAM-less NVMe SSDs** (allocates up to 64 MiB Host Memory Buffer for FTL metadata). Harmless no-op if the drive does not request HMB. |
 | `shadow_db=1` | **Required on Linux 6.12+/7.x** (where `cudaHostRegisterIoMemory` is unavailable in NVIDIA drivers) and on consumer motherboards/PCIe topologies without direct GPU→NVMe MMIO BAR writes. |
 | `queue_count=8` | Consumer NVMe drives typically support 4–16 I/O queue pairs (not the enterprise default of 160). If too high, `dmesg` reports the drive's exact limit. |
@@ -134,7 +133,6 @@ Load the kernel module for your unbound SSD. Choose flags matching your SSD and 
 sudo insmod target/mflashkv_target.ko \
     bdfs="$SSD_BDF" \
     serials="$SSD_SERIAL" \
-    allow_any_vendor=1 \
     enable_hmb=1 \
     shadow_db=1 \
     queue_count=8 \

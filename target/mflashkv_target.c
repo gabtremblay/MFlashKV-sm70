@@ -46,7 +46,6 @@ module_param_array(serials,charp,&nserials,0400);
 #define KT_MAX_VENDORS 16
 static unsigned int vendor_ids[KT_MAX_VENDORS];
 static unsigned int nvendor_ids;
-static bool allow_any_vendor;
 static bool enable_hmb;
 #ifdef MFLASHKV_TARGET_LOCAL
 static bool shadow_db;
@@ -54,15 +53,13 @@ module_param(shadow_db,bool,0400);
 MODULE_PARM_DESC(shadow_db,"Expose a host-DRAM shadow doorbell page with a kernel watcher for kernels/drivers without cudaHostRegisterIoMemory");
 #endif
 module_param_array(vendor_ids,uint,&nvendor_ids,0400);
-module_param(allow_any_vendor,bool,0400);
 module_param(enable_hmb,bool,0400);
 MODULE_PARM_DESC(vendor_ids,"Optional NVMe PCI vendor filter (up to 16 IDs, all vendors allowed by default)");
-MODULE_PARM_DESC(allow_any_vendor,"Compatibility alias: allow any PCI_CLASS_STORAGE_EXPRESS NVMe vendor matching bdfs and serials");
 MODULE_PARM_DESC(enable_hmb,"Allocate NVMe Host Memory Buffer (up to 64 MiB) when supported by DRAM-less SSDs");
 static bool vendor_allowed(unsigned short vendor)
 {
     unsigned int i;
-    if(!nvendor_ids || allow_any_vendor)return true;
+    if(!nvendor_ids)return true;
     for(i=0;i<nvendor_ids;i++)if(vendor_ids[i]==vendor)return true;
     return false;
 }
