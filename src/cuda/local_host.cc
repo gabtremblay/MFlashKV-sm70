@@ -166,7 +166,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         if (initial.remote.memory.buffer_kind == MFLASHKV_BUFFER_HBM) {
             if (memcmp(gpu.uuid.bytes, claim.ipc.gpu_uuid, sizeof(gpu.uuid.bytes)))
                 throw -EXDEV;
-            if (gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
+            if (gpu.major >= 9 && gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
                 throw -ENOTSUP;
         }
         // A claim consumes the QID. Only the successful claim owns the current slot addresses.

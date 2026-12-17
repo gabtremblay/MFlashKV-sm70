@@ -225,7 +225,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 |---|---|---|
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2+ (12.8 max for SM70), Volta (SM70) or newer GPU | `make -j lru-cuda ARCH=sm_70` |
 | CUDA local (SM70+) | Linux x86-64, Volta (SM70) or newer GPU, C++17, CUDA Toolkit 12.2+ (12.8 max for SM70) | `make -j cuda-local ARCH=sm_70 DEPTH=256` |
-| CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| CUDA with RoCE | Linux x86-64, Ampere (SM80) or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2+, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
@@ -255,10 +255,11 @@ Run commands from the repository root. Each example uses controller index 0, que
 
 The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples run a CUDA Graph. The commands below use a remote verbs target. For a local SSD on the GPU host, see the [Quick User Guide](#quick-user-guide-normal-nvme-hardware) above.
 
-1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read`, `write` and `bench_local` in `build/cuda/sm_90/d256/`. A space-separated list builds native code for each architecture and PTX for the first. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Build callers with the same `MFLASHKV_IO_DEPTH`.
+1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read`, `write` and `bench_local` in `build/cuda/sm_90/d256/`. Set `ARCH` to match the GPU (e.g. `sm_70` for V100, `sm_80` for A100, `sm_89` for L40S). For a space-separated list of architectures, the build generates native code for each and joins their names with `+` in the output path. PTX targets the first architecture, with a minimum of `compute_90` to preserve TMA and native DMA write ordering on Hopper and newer GPUs. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Build callers with the same `MFLASHKV_IO_DEPTH`.
 
    ```sh
-   make -j cuda DEPTH=256
+   ARCH=sm_90  # sm_80 for A100, sm_89 for L40S
+   make -j cuda ARCH="$ARCH" DEPTH=256
    ```
 
    With `BUILD=DIR`, `make cuda` writes its library and examples to `DIR`, and `make cuda-local` writes them to `DIR/cuda-local`.
@@ -275,11 +276,11 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 3. On the initiator, use its local GPU, HCA and GID index. Choose one command per connection. A read saves the block to `$RUN_DIRECTORY/block.bin`. A write overwrites the selected block with exactly 4096 bytes from `$INPUT_FILE`.
 
    ```sh
-   build/cuda/sm_90/d256/read "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK"
+   "build/cuda/$ARCH/d256/read" "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK"
    ```
 
    ```sh
-   build/cuda/sm_90/d256/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
+   "build/cuda/$ARCH/d256/write" "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
    ```
 
 4. The program creates `$RUN_DIRECTORY/peer.bin` and waits. Copy the file to the SSD host's run directory, connect the target there, then press Enter on the initiator. The program exits after the transfer completes.
@@ -292,9 +293,9 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For local access alone, `make target TRANSPORT=local` builds without RDMA dependencies.
 
-On Hopper (`sm_90+`) builds without `-DMFLASHKV_NO_TMA`, `finish` takes a CQ snapshot, loads the wave's staging slots into shared memory with Hopper TMA, and scatters the pages to their request addresses using 16 warps. On SM70–SM89 builds (`-DMFLASHKV_NO_TMA`), `finish` uses a direct warp-coalesced 128-bit copy path requiring <256 B of shared memory.
+For reads, `finish` uses 16 warps to copy staging slots to the requested addresses: Hopper and newer GPUs (`sm_90+`) load each 4 KiB page into shared memory with TMA, Ampere and Ada (`sm_80`/`sm_89`) use `cp.async`, and Volta (`sm_70`) uses a direct warp-coalesced 128-bit copy path.
 
-Slots default to DRAM. For GPU HBM on platforms that support SSD peer DMA and GPU ordering of incoming writes, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. Close local links before stopping the target.
+Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On pre-Hopper GPUs, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
 
 #### HIP
 

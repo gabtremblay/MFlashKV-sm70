@@ -2,10 +2,6 @@ ROOT := ../..
 CUDA ?= /usr/local/cuda
 DOCA ?= /opt/mellanox/doca
 ARCH ?= sm_90
-# Automatically disable Hopper TMA scratch buffer when building without sm_90+ targets.
-ifeq ($(filter sm_90 sm_90a sm_100 sm_100a sm_120,$(ARCH)),)
-override CPPFLAGS += -DMFLASHKV_NO_TMA
-endif
 # Largest queue depth a link may use (storage sizing); each link runs at the
 # depth its endpoint reports (256, 512, 1024 or 2048, at most DEPTH).
 DEPTH ?= 2048
@@ -25,8 +21,11 @@ NVCC := $(CUDA)/bin/nvcc
 # Keep the public layout and SDK headers in sync with every caller.
 override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
-# Include native code for each requested architecture and PTX for the first.
+# Keep TMA and native write ordering in forward-compatible PTX for Hopper and newer.
 PTX := $(patsubst sm_%,compute_%,$(firstword $(ARCH)))
+ifneq ($(filter compute_5% compute_6% compute_7% compute_8%,$(PTX)),)
+PTX := compute_90
+endif
 GENCODE := $(foreach sm,$(ARCH),-gencode arch=$(patsubst sm_%,compute_%,$(sm)),code=$(sm))
 NVFLAGS := -std=c++17 -O2 $(GENCODE) -gencode arch=$(PTX),code=$(PTX) -ccbin $(CXX) -Xcompiler=-Wall,-Wextra,-fPIC
 CUDA_LDFLAGS := -L$(CUDA)/lib64 -L$(CUDA)/lib64/stubs -Wl,-rpath,$(CUDA)/lib64

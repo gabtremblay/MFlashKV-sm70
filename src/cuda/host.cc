@@ -435,12 +435,14 @@ int create_context(const ContextOptions& options, IoContext** out) {
     try {
         int major = 0;
         detail::checked(c, cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, options.gpu));
-        detail::require(major >= 9, ENOTSUP);
+        detail::require(major >= 8, ENOTSUP);
         detail::checked(c, detail::configure_finish_kernels());
-        int ordering = 0;
-        detail::require(cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
-                                             options.gpu) == CUDA_SUCCESS);
-        detail::require(ordering >= CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER, ENOTSUP);
+        if (major >= 9) {
+            int ordering = 0;
+            detail::require(cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
+                                                 options.gpu) == CUDA_SUCCESS);
+            detail::require(ordering >= CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER, ENOTSUP);
+        }
         int count = 0;
         auto** list = ibv_get_device_list(&count);
         detail::require(list);

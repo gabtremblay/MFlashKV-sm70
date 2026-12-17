@@ -7,6 +7,7 @@
 
 namespace mflashkv::cuda {
 // Fused fetches payload with each CQ snapshot. Pipelined fetches confirmed reads.
+// With local HBM staging on Ampere and Ada, both copy whole waves after an ordering read.
 enum class ReadPolicy : uint32_t { Fused, Pipelined };
 
 namespace detail {

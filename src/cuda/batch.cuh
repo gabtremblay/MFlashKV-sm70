@@ -45,7 +45,7 @@ __device__ inline bool post_roce(DeviceLink* q, const Lanes& L, Operation op, co
     const auto& state = q->state.nvme;
     const uint32_t first = min(n, nvme.depth - state.sq_tail);
     const uint32_t sq_writes = 1 + (first < n), cq_reads = 1 + (n > nvme.depth - state.cq_head);
-    const uint32_t required = sq_writes + 2 + cq_reads + (contiguous ? 1 : scatter_blocks(n));
+    const uint32_t required = sq_writes + 2 + cq_reads + (contiguous ? 1 : scatter_blocks(n)) + mcst_blocks();
     if (required + q->state.nic.sq_pending_blocks > min(uint32_t(nic.sq_wqe_num), nic.cq_sq.cqe_num))
         return false;
     if (contiguous)
@@ -64,16 +64,6 @@ __device__ inline bool post_roce(DeviceLink* q, const Lanes& L, Operation op, co
     return true;
 }
 
-__device__ inline bool await_nic(DeviceLink* q, const Lanes& L, uint64_t deadline) {
-    int rc;
-    do {
-        if (bcast(L, now_ns()) > deadline)
-            return false;
-        rc = poll_send_cq(q, L);
-    } while (rc == EBUSY);
-    return rc == 0;
-}
-
 __device__ inline bool ready(const uint32_t* seen, const IoStatus* results, uint32_t i) {
     return (seen[i / 32] & (1u << (i % 32))) && results[i].code == IoCode::Pending;
 }
@@ -83,7 +73,7 @@ __device__ inline bool ready(const uint32_t* seen, const IoStatus* results, uint
 __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitState& wave,
                                    const IoRequest* req, IoStatus* results, const uint32_t* seen) {
     const auto& nic = q->remote.connection->nic;
-    const uint32_t room = min(uint32_t(nic.sq_wqe_num), nic.cq_sq.cqe_num);
+    const uint32_t room = min(uint32_t(nic.sq_wqe_num), nic.cq_sq.cqe_num) - mcst_blocks();
     uint32_t i = 0;
     while (i < wave.count && !ready(seen, results, i))
         ++i;
@@ -108,8 +98,7 @@ __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitSt
             q->state.nic.sq_pending_blocks += used;
             q->statistics.data_reads += pages;
         }
-        ring(q, L);
-        if (!await_nic(q, L, wave.deadline_ns))
+        if (!complete_reads(q, L, wave))
             return false;
         for (uint32_t j = begin + L.rank; j < i; j += L.size)
             if (ready(seen, results, j))
@@ -159,8 +148,7 @@ __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& L, const Su
         }
         if (!L.rank)
             ++q->statistics.cq_reads;
-        ring(q, L);
-        if (!await_nic(q, L, wave.deadline_ns) ||
+        if (!complete_reads(q, L, wave) ||
             !consume_cq(q, L, wave, seen, results, completed, errors, [&](uint32_t pos) {
                 const auto* entry = q->local.storage->nvme_cq_snapshot + pos;
                 return reinterpret_cast<const volatile uint64_t*>(entry)[1];

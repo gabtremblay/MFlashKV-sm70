@@ -50,7 +50,7 @@ Open a QID with `cuda::open_local_link(options, &link)`, where `LocalLinkOptions
 
 Submit `link.device` in the same `IoBatch` as usual, with a device address and zero key for each local request. A full CUDA build accepts local and RoCE links in the same batch array. Local links keep `link.context == nullptr`; the library manages their target mappings and CUDA registration during open and close. Retire graph references and close the link with `cuda::close_link(&link)`.
 
-Before claiming the QID, the library checks the queue depth and block range. For HBM it also checks the owning GPU and its DMA write ordering, so the caller can correct the GPU selection and retry. A claimed QID can be used again after target reinitialization. If local open or close returns `cuda::kProcessExitRequired` (`-EOWNERDEAD`), exit the process to release its CUDA mappings and target file before stopping the target.
+Before claiming the QID, the library checks the queue depth and block range. For HBM it also checks the owning GPU. Hopper and newer GPUs must support native ordering of incoming DMA writes. A claimed QID can be used again after target reinitialization. If local open or close returns `cuda::kProcessExitRequired` (`-EOWNERDEAD`), exit the process to release its CUDA mappings and target file before stopping the target.
 
 ### Execution and completion
 
@@ -68,6 +68,8 @@ Pair the two kernels in stream order, or use an event or graph edge across CUDA 
 |---|---|---|
 | `Fused` (default) | Takes a CQ snapshot, copies the wave's staging slots, then checks the snapshot. Each retry copies only slots whose CIDs are still outstanding. | Posts CQ and payload reads in one NIC submission. Polling can reread pending pages and any pages between them. |
 | `Pipelined` | Copies individual slots as their successful CQEs arrive. | Fetches pages for successful NVMe commands in windows after reading the CQ. |
+
+On Ampere and Ada with local HBM staging, both policies wait for all CQEs in the wave. If any request succeeded, the SSD fetches one more command from GPU memory to order its earlier DMA writes. This command reads one LBA from a successful request into the spare staging slot. After it completes successfully, the GPU copies the entire wave, so even a failed request's destination may be overwritten. A failed synchronization read faults the link and leaves the affected requests with `TransportError`.
 
 The policy is selected at enqueue or capture time and applies to all waves on all links in that call. Writes read only the NVMe CQ during completion. Each wave's timeout starts when its NVMe commands are published. For the first wave, this includes the interval between submit and finish.
 
